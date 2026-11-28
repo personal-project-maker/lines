@@ -8,6 +8,9 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
+/** A prompt into your ear at a word: your own words, or (text = null) the next 5 words. */
+class Feed(var text: String?, var always: Boolean)
+
 class Item(val cue: String?, var t: String, val u: String?) {
     var skip = false
     val skipWords = HashSet<Int>()
@@ -16,6 +19,8 @@ class Item(val cue: String?, var t: String, val u: String?) {
     var readAloud = false           // one of your lines the phone reads for you
     var note: String? = null        // a director's or blocking note on this line
     val marks = HashMap<Int, String>() // word index -> "pause" or "breath", shown after that word
+    val feeds = HashMap<Int, Feed>()   // word index -> feed point
+    var feedZone = false               // feed me if I pause anywhere in this line
     var lookedAt = 0L
     var extra: JSONObject? = null   // any other fields, kept as they were
 
@@ -23,6 +28,7 @@ class Item(val cue: String?, var t: String, val u: String?) {
 }
 class Scene(val id: String, val title: String, val pre: Boolean, val items: MutableList<Item>) {
     var skip = false
+    var feedZone = false               // feed me if I pause anywhere in this scene
     var extra: JSONObject? = null
 }
 class Script(val title: String, val scenes: List<Scene>) {
@@ -34,6 +40,7 @@ class Script(val title: String, val scenes: List<Scene>) {
             val so = copyOf(sc.extra)
             so.put("id", sc.id); so.put("title", sc.title); so.put("pre", sc.pre)
             if (sc.skip) so.put("skip", true) else so.remove("skip")
+            if (sc.feedZone) so.put("feedZone", true) else so.remove("feedZone")
             val items = JSONArray()
             for (it in sc.items) {
                 val io = copyOf(it.extra)
@@ -44,6 +51,12 @@ class Script(val title: String, val scenes: List<Scene>) {
                 if (it.orig != null) io.put("orig", it.orig) else io.remove("orig")
                 if (it.readAloud) io.put("readAloud", true) else io.remove("readAloud")
                 if (!it.note.isNullOrBlank()) io.put("note", it.note) else io.remove("note")
+                if (it.feedZone) io.put("feedZone", true) else io.remove("feedZone")
+                if (it.feeds.isNotEmpty()) {
+                    val fo = JSONObject()
+                    for ((k, f) in it.feeds) { val one = JSONObject(); if (!f.text.isNullOrBlank()) one.put("t", f.text); one.put("always", f.always); fo.put(k.toString(), one) }
+                    io.put("feeds", fo)
+                } else io.remove("feeds")
                 if (it.marks.isNotEmpty()) { val mo = JSONObject(); for ((k, v) in it.marks) mo.put(k.toString(), v); io.put("marks", mo) } else io.remove("marks")
                 if (it.looked > 0) { io.put("looked", it.looked); io.put("lookedAt", it.lookedAt) } else { io.remove("looked"); io.remove("lookedAt") }
                 items.put(io)
@@ -187,18 +200,22 @@ object ScriptLoader {
                 if (it.has("orig")) item.orig = it.optString("orig")
                 item.readAloud = it.optBoolean("readAloud", false)
                 if (it.has("note")) item.note = it.optString("note").ifBlank { null }
+                item.feedZone = it.optBoolean("feedZone", false)
+                it.optJSONObject("feeds")?.let { fo -> for (k in fo.keys()) { val wi = k.toIntOrNull() ?: continue; val one = fo.optJSONObject(k) ?: continue
+                    item.feeds[wi] = Feed(one.optString("t", "").ifBlank { null }, one.optBoolean("always", false)) } }
                 it.optJSONObject("marks")?.let { mo -> for (k in mo.keys()) k.toIntOrNull()?.let { wi -> item.marks[wi] = mo.optString(k) } }
                 item.looked = it.optInt("looked", 0)
                 item.lookedAt = it.optLong("lookedAt", 0L)
                 val extra = JSONObject(it.toString())
-                for (key in listOf("cue", "t", "u", "skip", "skipWords", "orig", "looked", "lookedAt", "readAloud", "note", "marks")) extra.remove(key)
+                for (key in listOf("cue", "t", "u", "skip", "skipWords", "orig", "looked", "lookedAt", "readAloud", "note", "marks", "feedZone", "feeds")) extra.remove(key)
                 if (extra.length() > 0) item.extra = extra
                 items.add(item)
             }
             val scene = Scene(sc.optString("id", (i + 1).toString()), sc.optString("title", ""), sc.optBoolean("pre", false), items)
             scene.skip = sc.optBoolean("skip", false)
+            scene.feedZone = sc.optBoolean("feedZone", false)
             val sx = JSONObject(sc.toString())
-            for (key in listOf("id", "title", "pre", "items", "skip")) sx.remove(key)
+            for (key in listOf("id", "title", "pre", "items", "skip", "feedZone")) sx.remove(key)
             if (sx.length() > 0) scene.extra = sx
             scenes.add(scene)
         }

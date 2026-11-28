@@ -49,6 +49,8 @@ button:focus-visible,select:focus-visible{outline:3px solid var(--accent);outlin
 .pm{color:#7fb2ff;font-weight:700}
 .note{display:block;color:#7fb2ff;font-size:.65em;font-style:italic;margin-top:.2em}
 body.nonotes .note{display:none}
+#box .fp{display:none;font-size:.6em}
+#box.editing .fp{display:inline}
 #lockmsg{display:none;color:var(--accent);font-size:.85em;margin-bottom:6px}
 .sheet{position:fixed;left:0;right:0;bottom:0;background:var(--panel);border-radius:18px 18px 0 0;padding:14px;display:none;flex-direction:column;gap:8px;z-index:20;box-shadow:0 -8px 30px rgba(0,0,0,.6);max-width:900px;margin:0 auto}
 .sheet.on{display:flex}
@@ -83,6 +85,7 @@ body.nonotes .note{display:none}
   </div>
   <div id="lockmsg">Their script is locked for performance, so editing is off.</div>
   <div id="wrapbox"><div id="box" tabindex="0" aria-label="Script"><div class="msg" id="placeholder">Waiting for the phone...</div></div><div id="reading" aria-hidden="true"></div></div>
+  <button id="feed" style="width:100%;margin-top:8px;min-height:52px;font-weight:700" aria-label="Feed them the next words through their hearing aid">Feed them the line</button>
   <button id="looked" aria-label="They looked at the script. Marks this line as not yet learned">They looked</button>
   <div class="bottom">
     <button id="back">Back a line</button>
@@ -163,12 +166,13 @@ function render(){
     (sc.items||[]).forEach((it,ii)=>{
       const note=it.note?`<span class="note">Note: ${esc(it.note)}</span>`:'';
       if(it.cue){h+=`<div class="cue${sc.skip||it.skip?' skip':''}" data-si="${si}" data-ii="${ii}"><b>${esc(it.cue)}:</b> ${esc(it.t)}${note}</div>`;return}
-      const marks=it.marks||{};
+      const marks=it.marks||{},feeds=it.feeds||{};
       const sk=new Set(it.skipWords||[]);
       h+=`<p class="ln${sc.skip||it.skip?' skip':''}" data-si="${si}" data-ii="${ii}">`;
+      if(it.feedZone||sc.feedZone)h+=`<span class="fp" title="Feeds if they pause in this line">\uD83D\uDC42 </span>`;
       if(it.readAloud)h+=`<span class="mark" style="color:var(--muted)" title="Read aloud for you">\uD83D\uDD0A</span>`;
       if(it.looked)h+=`<span class="mark" title="Looked at ${it.looked} times">\u25CF${it.looked>1?it.looked:''}</span>`;
-      words(it.t).forEach((w,wi)=>{const mk=marks[wi];h+=`<span class="w${sk.has(wi)?' skip':''}" data-si="${si}" data-ii="${ii}" data-wi="${wi}">${esc(w)}</span>${mk?`<span class="pm" title="${mk} mark"> ${mk==='breath'?'\u2713':'//'}</span>`:''} `});
+      words(it.t).forEach((w,wi)=>{const mk=marks[wi],fd=feeds[wi];if(fd)h+=`<span class="fp" title="${fd.always?'Always feeds here':'Feeds here if they pause'}">${fd.always?'\uD83D\uDD14':'\uD83D\uDC42'}</span>`;h+=`<span class="w${sk.has(wi)?' skip':''}" data-si="${si}" data-ii="${ii}" data-wi="${wi}">${esc(w)}</span>${mk?`<span class="pm" title="${mk} mark"> ${mk==='breath'?'\u2713':'//'}</span>`:''} `});
       h+=note+'</p>';
     });
   });
@@ -240,6 +244,7 @@ $('notes').checked=localStorage.getItem('remote.notes')!=='0';document.body.clas
 $('notes').onchange=e=>{localStorage.setItem('remote.notes',e.target.checked?'1':'0');document.body.classList.toggle('nonotes',!e.target.checked)};
 $('readon').onchange=e=>send({type:'read',value:e.target.checked});
 $('show').onchange=e=>send({type:'show',level:+e.target.value});
+$('feed').onclick=()=>{send({type:'feed'});toast('Feeding them the line')};
 $('looked').onclick=()=>{send({type:'looked'});toast('Marked as looked at')};
 $('back').onclick=()=>send({type:'step',dir:-1});
 $('fwd').onclick=()=>send({type:'step',dir:1});
@@ -291,15 +296,20 @@ function openEdit(t){
       if(mk!=='pause')btns.push([`Add a pause mark after "${w}"`,()=>send({type:'mark',si,ii,wi,kind:'pause'})]);
       if(mk!=='breath')btns.push([`Add a breath mark after "${w}"`,()=>send({type:'mark',si,ii,wi,kind:'breath'})]);
       if(mk)btns.push([`Remove the mark after "${w}"`,()=>send({type:'mark',si,ii,wi,kind:''})]);
+      const fd=(it.feeds||{})[wi];
+      btns.push([fd?`Change the feed at "${w}"`:`Add a feed at "${w}"`,()=>feedEdit(si,ii,wi)]);
+      if(fd)btns.push([`Remove the feed at "${w}"`,()=>send({type:'feedPoint',si,ii,wi,remove:true})]);
     }
     btns.push([it.skip?"Don't skip this line":'Skip this line',()=>send({type:'edit',op:'skipItem',si,ii,value:!it.skip})]);
     if(!it.cue)btns.push([it.readAloud?'Stop reading this line for them':'Read this line aloud for them',()=>send({type:'edit',op:'readAloud',si,ii,value:!it.readAloud})]);
     btns.push(['Change the wording',()=>wording(si,ii)]);
+    if(!it.cue)btns.push([it.feedZone?'Stop feeding them if they pause in this line':'Feed them if they pause in this line',()=>send({type:'feedZone',si,ii,value:!it.feedZone})]);
     btns.push([it.note?'Change the note':'Add a note',()=>noteEdit(si,ii)]);
     if(it.note)btns.push(['Delete the note',()=>send({type:'note',si,ii,t:''})]);
     if(it.orig!=null)btns.push(['Put back the original wording',()=>send({type:'edit',op:'restore',si,ii})]);
     if(it.looked)btns.push([`Clear the "looked" mark (${it.looked})`,()=>send({type:'unlook',si,ii})]);
   }
+  btns.push([sc.feedZone?'Stop feeding them if they pause in this scene':'Feed them if they pause anywhere in this scene',()=>send({type:'feedZone',si,ii:-1,value:!sc.feedZone})]);
   btns.push([sc.skip?"Don't skip this scene":'Skip this whole scene',()=>send({type:'edit',op:'skipScene',si,value:!sc.skip})]);
   sheet(ii>=0?short(sc.items[ii].t):((sc.id||'')+' '+(sc.title||'')).trim(),btns);
 }
@@ -312,6 +322,15 @@ function wording(si,ii){
   save.onclick=()=>{const t=$('wtext').value.replace(/\s+/g,' ').trim();closeSheet();if(t&&t!==it.t)send({type:'edit',op:'text',si,ii,t})};
   const c=document.createElement('button');c.textContent='Cancel';c.onclick=closeSheet;
   s.append(save,c);s.classList.add('on');$('cover').classList.add('on');$('wtext').focus();
+}
+function feedEdit(si,ii,wi){
+  const it=SCRIPT.scenes[si].items[ii],fd=(it.feeds||{})[wi]||{};const s=$('sheet');
+  s.innerHTML=`<div class="what" id="what">Feed at "${esc(words(it.t)[wi]||'')}"</div><div class="what">What should it say into their ear? Leave empty for the next 5 words.</div><textarea id="ftext" aria-label="Feed words" style="min-height:60px"></textarea><label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="falways" style="width:22px;height:22px"> Always give this, even if they don't pause</label><div class="what">Unticked, it only feeds if they pause here for 4 seconds.</div>`;
+  $('ftext').value=fd.t||'';$('falways').checked=!!fd.always;
+  const save=document.createElement('button');save.className='primary';save.textContent='Save';
+  save.onclick=()=>{const t=$('ftext').value.trim(),always=$('falways').checked;closeSheet();send({type:'feedPoint',si,ii,wi,t,always})};
+  const c=document.createElement('button');c.textContent='Cancel';c.onclick=closeSheet;
+  s.append(save,c);s.classList.add('on');$('cover').classList.add('on');$('ftext').focus();
 }
 function noteEdit(si,ii){
   const it=SCRIPT.scenes[si].items[ii];const s=$('sheet');

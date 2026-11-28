@@ -2,7 +2,9 @@ package org.linesapp.follow
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.app.Activity
@@ -87,6 +89,12 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     private var sceneStarts: List<Int> = emptyList()
     private var locked = false
     private var showNotes = true
+    private var lastVoiceAt = 0L      // last time the recogniser heard real words (not just noise)
+    private var lastMoveAt = 0L       // last time your place moved
+    private var pauseFedPos = -1      // place we already fed after a pause (once per place)
+    private var alwaysFedPos = -1     // place we already gave an always-feed at
+    private var feedCounter = 0
+    private val FEED_PAUSE_MS = 4000L
     private val REQ_BACKUP_NEW = 3
     private val REQ_RESTORE = 4
     private lateinit var pauseBtn: Button
@@ -301,6 +309,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         setEditMode(false)
         applyLock()
         handler.post(ticker)
+        handler.post(pauseWatch)
 
         scroll.post {
             val h = scroll.height
@@ -319,6 +328,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
             b.contentDescription = b.text.toString() + if (active) ", selected" else ""
         }
         style(performBtn, !on); style(editBtn, on)
+        if (model != null) redrawKeepingPlace(save = false)
         scrollBg.setStroke(if (on) dp(3) else 0, ACCENT)
         if (on) toast("Edit mode: tap a word or line to skip it or change it")
     }
@@ -503,7 +513,17 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                         sb.setSpan(ForegroundColorSpan(LOOKED), ms, sb.length - 1, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                         sb.setSpan(RelativeSizeSpan(0.6f), ms, sb.length - 1, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                     }
+                    if (editMode && (it.feedZone || sc.feedZone)) {
+                        val zs = sb.length
+                        sb.append("\uD83D\uDC42 ")
+                        sb.setSpan(RelativeSizeSpan(0.55f), zs, sb.length - 1, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
                     for (d in u.disp) {
+                        if (editMode) it.feeds[d.wi]?.let { f ->
+                            val fs = sb.length
+                            sb.append(if (f.always) "\uD83D\uDD14" else "\uD83D\uDC42")
+                            sb.setSpan(RelativeSizeSpan(0.6f), fs, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        }
                         d.charStart = sb.length
                         sb.append(d.w)
                         d.charEnd = sb.length
@@ -621,6 +641,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         var target = now?.charStart ?: sp.length
         if (u != null && p == u.start && u.anchorChar >= 0) target = u.anchorChar
         if (moved || force) scrollToChar(target, smooth)
+        if (moved) { lastMoveAt = System.currentTimeMillis(); checkAlwaysFeed() }
         scheduleState()
         if (read && readOn && p != lastArrival) maybeRead()
     }
@@ -712,15 +733,20 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                 if (mk != "pause") add("Add a pause mark after \"${w.w}\"") { setMark(si, ii, w.wi, "pause") }
                 if (mk != "breath") add("Add a breath mark after \"${w.w}\"") { setMark(si, ii, w.wi, "breath") }
                 if (mk != null) add("Remove the mark after \"${w.w}\"") { setMark(si, ii, w.wi, "") }
+                val fp = item.feeds[w.wi]
+                add(if (fp == null) "Add a feed at \"${w.w}\"" else "Change the feed at \"${w.w}\"") { askFeed(si, ii, w.wi) }
+                if (fp != null) add("Remove the feed at \"${w.w}\"") { setFeed(si, ii, w.wi, null) }
             }
             add(if (item.skip) "Don't skip this line" else "Skip this line") { edit("skipItem", si, ii, -1, !item.skip, null) }
             if (item.cue == null) add(if (item.readAloud) "Stop reading this line for me" else "Read this line aloud for me") { edit("readAloud", si, ii, -1, !item.readAloud, null) }
             add("Change the wording") { askWording(si, ii) }
+            if (item.cue == null) add(if (item.feedZone) "Stop feeding me if I pause in this line" else "Feed me if I pause in this line") { setFeedZone(si, ii, !item.feedZone) }
             add(if (item.note.isNullOrBlank()) "Add a note" else "Change the note") { askNote(si, ii) }
             if (!item.note.isNullOrBlank()) add("Delete the note") { setNote(si, ii, "") }
             if (item.looked > 0) add("Clear the \"looked\" mark (${item.looked})") { setLooked(si, ii, 0) }
             if (item.orig != null) add("Put back the original wording") { edit("restore", si, ii, -1, true, null) }
         }
+        add(if (scene.feedZone) "Stop feeding me if I pause in this scene" else "Feed me if I pause anywhere in this scene") { setFeedZone(si, -1, !scene.feedZone) }
         add(if (scene.skip) "Don't skip this scene" else "Skip this whole scene") { edit("skipScene", si, -1, -1, !scene.skip, null) }
         AlertDialog.Builder(this)
             .setTitle(if (ii >= 0) shorten(scene.items[ii].t) else (scene.id + " " + scene.title).trim())
@@ -889,6 +915,8 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     private fun blockDone(uid: String) {
         if (readingBlock == 0 || !uid.startsWith("b$readingBlock-")) return
         readingBlock = 0
+        lastMoveAt = System.currentTimeMillis()
+        handler.post { checkAlwaysFeed() }
         val a = afterReadPos
         afterReadPos = -1
         if (a >= 0) setPos(a, read = true)
@@ -1025,6 +1053,136 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         if (item.cue != null) return 0L
         val last = item.words().size - 1
         return when (item.marks[last]) { "pause" -> 2000L; "breath" -> 1000L; else -> 0L }
+    }
+
+    // ---------------- feeding lines into your hearing aid ----------------
+    private fun realWords(t: String): Boolean = t.replace("[unk]", " ").isNotBlank()
+
+    /** Only speak feeds privately: a hearing aid, Bluetooth earpiece or earphones. Never the phone's speaker. */
+    private fun privateAudioConnected(): Boolean {
+        return try {
+            val am = getSystemService(AUDIO_SERVICE) as AudioManager
+            val ok = mutableSetOf(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_USB_HEADSET)
+            if (Build.VERSION.SDK_INT >= 28) ok.add(AudioDeviceInfo.TYPE_HEARING_AID)
+            if (Build.VERSION.SDK_INT >= 31) ok.add(AudioDeviceInfo.TYPE_BLE_HEADSET)
+            am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { it.type in ok }
+        } catch (e: Exception) { false }
+    }
+
+    private fun nowWord(): DispWord? { for (w in words) if (w.from < w.to && w.to > p) return w; return null }
+
+    /** The next five words from where you are. */
+    private fun nextWords(n: Int = 5): String {
+        val now = nowWord() ?: return ""
+        val start = words.indexOf(now)
+        val out = ArrayList<String>()
+        var i = start
+        while (i < words.size && out.size < n) { if (!words[i].skipped) out.add(words[i].w); i++ }
+        return out.joinToString(" ")
+    }
+
+    private fun itemOf(w: DispWord): Item? = script?.scenes?.getOrNull(w.si)?.items?.getOrNull(w.ii)
+
+    /** Always-feeds: as you reach the word, before you need it. */
+    private fun checkAlwaysFeed() {
+        if (readingBlock != 0 || p == alwaysFedPos) return
+        val w = nowWord() ?: return
+        if (w.from != p) return
+        val f = itemOf(w)?.feeds?.get(w.wi) ?: return
+        if (!f.always) return
+        alwaysFedPos = p
+        speakFeed(f.text ?: nextWords(), countAsLook = false)
+    }
+
+    /** Pause feeds: in a pause area, or at a pause feed point, after 4 seconds without progress or words. */
+    private val pauseWatch = object : Runnable {
+        override fun run() {
+            handler.postDelayed(this, 250)
+            if (paused || speech == null || readingBlock != 0 || script == null || p == pauseFedPos) return
+            val now = System.currentTimeMillis()
+            if (now - max(lastMoveAt, lastVoiceAt) < FEED_PAUSE_MS) return
+            val w = nowWord() ?: return
+            val item = itemOf(w) ?: return
+            val scene = script?.scenes?.getOrNull(w.si) ?: return
+            val point = item.feeds[w.wi]?.takeIf { !it.always && w.from == p }
+            if (point == null && !item.feedZone && !scene.feedZone) return
+            pauseFedPos = p
+            speakFeed(point?.text ?: nextWords(), countAsLook = true)
+        }
+    }
+
+    /** A feed asked for from the remote page. */
+    private fun feedNow(manual: Boolean) {
+        val w = nowWord() ?: return
+        val f = itemOf(w)?.feeds?.get(w.wi)?.takeIf { w.from == p }
+        speakFeed(f?.text ?: nextWords(), countAsLook = manual)
+    }
+
+    private fun speakFeed(words0: String, countAsLook: Boolean) {
+        val text = words0.trim()
+        if (text.isEmpty()) return
+        if (countAsLook) {
+            val w = nowWord()
+            if (w != null) { val item = itemOf(w); if (item != null) { item.looked++; item.lookedAt = System.currentTimeMillis(); noteRehearsed(w.si, 1); redrawKeepingPlace() } }
+        }
+        lastMoveAt = System.currentTimeMillis()
+        val t = tts
+        if (!privateAudioConnected()) { setStatus("Feed: $text  (not spoken: no hearing aid or earphones connected)", speech != null); return }
+        if (!ttsReady || t == null) { setStatus("Feed: $text  (the phone's voice isn't ready)", speech != null); return }
+        setStatus("Feed: $text", speech != null)
+        voiceFor(ME)?.let { v -> try { t.setVoice(v) } catch (_: Exception) {} }
+        t.setPitch(pitchFor(ME))
+        t.setSpeechRate(prefs.getFloat("rate", 1f) * 1.1f)
+        t.speak(text, TextToSpeech.QUEUE_ADD, null, "feed-${++feedCounter}")
+    }
+
+    private fun setFeed(si: Int, ii: Int, wi: Int, f: Feed?) {
+        if (locked) { toast("The script is locked for performance"); return }
+        val item = script?.scenes?.getOrNull(si)?.items?.getOrNull(ii) ?: return
+        if (item.cue != null || wi < 0) return
+        if (f == null) item.feeds.remove(wi) else item.feeds[wi] = f
+        alwaysFedPos = -1; pauseFedPos = -1
+        redrawKeepingPlace()
+    }
+
+    private fun setFeedZone(si: Int, ii: Int, on: Boolean) {
+        if (locked) { toast("The script is locked for performance"); return }
+        val scene = script?.scenes?.getOrNull(si) ?: return
+        if (ii < 0) scene.feedZone = on else scene.items.getOrNull(ii)?.feedZone = on
+        redrawKeepingPlace()
+    }
+
+    private fun askFeed(si: Int, ii: Int, wi: Int) {
+        val item = script?.scenes?.getOrNull(si)?.items?.getOrNull(ii) ?: return
+        val old = item.feeds[wi]
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.setPadding(dp(20), dp(8), dp(20), 0)
+        val hint = TextView(this)
+        hint.text = "What should it say into your ear? Leave this empty to hear the next 5 words."
+        hint.setTextColor(MUTED); hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        box.addView(hint)
+        val et = EditText(this)
+        et.setText(old?.text ?: "")
+        et.hint = "Next 5 words"
+        et.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        box.addView(et, LinearLayout.LayoutParams(-1, -2))
+        val always = android.widget.CheckBox(this)
+        always.text = "Always give me this, even if I don't pause"
+        always.isChecked = old?.always ?: false
+        always.setTextColor(TEXT)
+        box.addView(always)
+        val note = TextView(this)
+        note.text = "Unticked, it only feeds if you pause here for 4 seconds."
+        note.setTextColor(MUTED); note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        box.addView(note)
+        AlertDialog.Builder(this)
+            .setTitle("Feed at \"${item.words().getOrNull(wi) ?: ""}\"")
+            .setView(box)
+            .setPositiveButton("Save") { _, _ -> setFeed(si, ii, wi, Feed(et.text.toString().trim().ifBlank { null }, always.isChecked)) }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     // ---------------- lock for performance ----------------
@@ -1522,6 +1680,10 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                     "scroll" -> { val r = ref("ref") ?: return@runOnUiThread
                         charFor(r[0], r.getOrElse(1) { -1 }, r.getOrElse(2) { -1 })?.let { scrollToChar(it, true) } }
                     "looked" -> markLooked()
+                    "feed" -> feedNow(manual = true)
+                    "feedPoint" -> setFeed(o.optInt("si", -1), o.optInt("ii", -1), o.optInt("wi", -1),
+                        if (o.optBoolean("remove", false)) null else Feed(o.optString("t", "").ifBlank { null }, o.optBoolean("always", false)))
+                    "feedZone" -> setFeedZone(o.optInt("si", -1), o.optInt("ii", -1), o.optBoolean("value", true))
                     "mark" -> setMark(o.optInt("si", -1), o.optInt("ii", -1), o.optInt("wi", -1), o.optString("kind"))
                     "note" -> setNote(o.optInt("si", -1), o.optInt("ii", -1), o.optString("t"))
                     "show" -> setShow(o.optInt("level", 0))
@@ -1772,12 +1934,14 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         val t = try { JSONObject(hypothesis ?: return).optString("partial") } catch (e: Exception) { return }
         if (t == lastPartial) return
         lastPartial = t
+        if (realWords(t)) lastVoiceAt = System.currentTimeMillis()
         heard(t, final = false)
     }
 
     override fun onResult(hypothesis: String?) {
         val t = try { JSONObject(hypothesis ?: return).optString("text") } catch (e: Exception) { return }
         lastPartial = ""
+        if (realWords(t)) lastVoiceAt = System.currentTimeMillis()
         heard(t, final = true)
     }
 
