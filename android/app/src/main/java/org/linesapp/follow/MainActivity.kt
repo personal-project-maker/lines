@@ -734,12 +734,18 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                 if (mk != "breath") add("Add a breath mark after \"${w.w}\"") { setMark(si, ii, w.wi, "breath") }
                 if (mk != null) add("Remove the mark after \"${w.w}\"") { setMark(si, ii, w.wi, "") }
                 val fp = item.feeds[w.wi]
-                add(if (fp == null) "Add a feed at \"${w.w}\"" else "Change the feed at \"${w.w}\"") { askFeed(si, ii, w.wi) }
+                add((if (fp?.always == true) "Change: " else "") + "Always feed me at \"${w.w}\"") { askFeed(si, ii, w.wi, true) }
+                add((if (fp != null && !fp.always) "Change: " else "") + "Feed me at \"${w.w}\" if I pause") { askFeed(si, ii, w.wi, false) }
                 if (fp != null) add("Remove the feed at \"${w.w}\"") { setFeed(si, ii, w.wi, null) }
             }
             add(if (item.skip) "Don't skip this line" else "Skip this line") { edit("skipItem", si, ii, -1, !item.skip, null) }
             if (item.cue == null) add(if (item.readAloud) "Stop reading this line for me" else "Read this line aloud for me") { edit("readAloud", si, ii, -1, !item.readAloud, null) }
             add("Change the wording") { askWording(si, ii) }
+            if (item.cue == null && w == null) {
+                val f0 = item.feeds[0]
+                add(if (f0?.always == true) "Change the feed at the start of this line" else "Always feed me the start of this line") { askFeed(si, ii, 0, true) }
+                if (f0 != null) add("Remove the feed at the start of this line") { setFeed(si, ii, 0, null) }
+            }
             if (item.cue == null) add(if (item.feedZone) "Stop feeding me if I pause in this line" else "Feed me if I pause in this line") { setFeedZone(si, ii, !item.feedZone) }
             add(if (item.note.isNullOrBlank()) "Add a note" else "Change the note") { askNote(si, ii) }
             if (!item.note.isNullOrBlank()) add("Delete the note") { setNote(si, ii, "") }
@@ -1153,14 +1159,16 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         redrawKeepingPlace()
     }
 
-    private fun askFeed(si: Int, ii: Int, wi: Int) {
+    private fun askFeed(si: Int, ii: Int, wi: Int, always: Boolean) {
         val item = script?.scenes?.getOrNull(si)?.items?.getOrNull(ii) ?: return
         val old = item.feeds[wi]
         val box = LinearLayout(this)
         box.orientation = LinearLayout.VERTICAL
         box.setPadding(dp(20), dp(8), dp(20), 0)
         val hint = TextView(this)
-        hint.text = "What should it say into your ear? Leave this empty to hear the next 5 words."
+        hint.text = (if (always) "Every time you reach this word, it says this into your ear, pause or not."
+            else "If you pause here for 4 seconds, it says this into your ear.") +
+            "\n\nType your own words, or leave it empty to hear the next 5 words of the script."
         hint.setTextColor(MUTED); hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
         box.addView(hint)
         val et = EditText(this)
@@ -1168,19 +1176,11 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         et.hint = "Next 5 words"
         et.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
         box.addView(et, LinearLayout.LayoutParams(-1, -2))
-        val always = android.widget.CheckBox(this)
-        always.text = "Always give me this, even if I don't pause"
-        always.isChecked = old?.always ?: false
-        always.setTextColor(TEXT)
-        box.addView(always)
-        val note = TextView(this)
-        note.text = "Unticked, it only feeds if you pause here for 4 seconds."
-        note.setTextColor(MUTED); note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-        box.addView(note)
+        val word = item.words().getOrNull(wi) ?: ""
         AlertDialog.Builder(this)
-            .setTitle("Feed at \"${item.words().getOrNull(wi) ?: ""}\"")
+            .setTitle(if (always) "Always feed me at \"$word\"" else "Feed me at \"$word\" if I pause")
             .setView(box)
-            .setPositiveButton("Save") { _, _ -> setFeed(si, ii, wi, Feed(et.text.toString().trim().ifBlank { null }, always.isChecked)) }
+            .setPositiveButton("Save") { _, _ -> setFeed(si, ii, wi, Feed(et.text.toString().trim().ifBlank { null }, always)) }
             .setNegativeButton("Cancel", null)
             .show()
     }
