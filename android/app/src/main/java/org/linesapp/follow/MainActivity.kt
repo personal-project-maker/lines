@@ -1,6 +1,10 @@
 package org.linesapp.follow
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
@@ -47,7 +51,6 @@ import org.json.JSONObject
 import org.vosk.Model
 import org.vosk.Recognizer
 import org.vosk.android.RecognitionListener
-import org.vosk.android.SpeechService
 import java.io.File
 import java.io.FileOutputStream
 import kotlin.concurrent.thread
@@ -65,6 +68,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     private val ACCENT = Color.parseColor("#F2C14E")
     private val OK = Color.parseColor("#6FD08C")
     private val LOOKED = Color.parseColor("#FF7A7A")
+    private val MARK = Color.parseColor("#7FB2FF")
 
     private val REQ_MIC = 1
     private val REQ_FILE = 2
@@ -76,7 +80,15 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     private lateinit var titleView: TextView
     private lateinit var statusView: TextView
     private lateinit var dot: View
-    private lateinit var sceneSpinner: Spinner
+    private lateinit var timerView: TextView
+    private lateinit var modeRow: LinearLayout
+    private lateinit var menuBtn: Button
+    private var sceneLabels: List<String> = emptyList()
+    private var sceneStarts: List<Int> = emptyList()
+    private var locked = false
+    private var showNotes = true
+    private val REQ_BACKUP_NEW = 3
+    private val REQ_RESTORE = 4
     private lateinit var pauseBtn: Button
 
     private var script: Script? = null
@@ -92,7 +104,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
 
     private var voskModel: Model? = null
     private var recognizer: Recognizer? = null
-    private var speech: SpeechService? = null
+    private var speech: MicLoop? = null
     private var paused = false
     private var visible = false
 
@@ -134,6 +146,8 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         fontScale = prefs.getFloat("fontScale", 1f)
         showLevel = prefs.getInt("show", 0)
         readOn = prefs.getBoolean("readOn", false)
+        showNotes = prefs.getBoolean("showNotes", true)
+        locked = prefs.getBoolean("locked", false)
         runs = try { JSONArray(prefs.getString("runs", "[]")) } catch (e: Exception) { JSONArray() }
         local = LocalServer(this, this)
         val room = prefs.getString("room", null)
@@ -183,47 +197,50 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         root.setBackgroundColor(BG)
         root.setPadding(dp(12), dp(10), dp(12), dp(10))
 
+        // Header: title with status underneath, then the run timer and Menu. Tap the title to jump to a scene.
         val top = LinearLayout(this)
         top.orientation = LinearLayout.HORIZONTAL
         top.gravity = Gravity.CENTER_VERTICAL
+        top.setPadding(0, 0, 0, dp(8))
+        val head = LinearLayout(this)
+        head.orientation = LinearLayout.VERTICAL
         titleView = TextView(this)
         titleView.setTextColor(TEXT)
         titleView.setTypeface(null, Typeface.BOLD)
         titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-        titleView.maxLines = 2
-        top.addView(titleView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        val smaller = button("A-") { changeFont(-0.1f) }
-        smaller.contentDescription = "Smaller text"
-        val bigger = button("A+") { changeFont(0.1f) }
-        bigger.contentDescription = "Bigger text"
-        lateinit var menuBtn: Button
-        menuBtn = button("Menu") { showMenu(menuBtn) }
-        val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        lp.marginStart = dp(6)
-        top.addView(smaller, lp); top.addView(bigger, LinearLayout.LayoutParams(lp)); top.addView(menuBtn, LinearLayout.LayoutParams(lp))
-        root.addView(top)
-
-        val statusRow = LinearLayout(this)
-        statusRow.orientation = LinearLayout.HORIZONTAL
-        statusRow.gravity = Gravity.CENTER_VERTICAL
-        statusRow.setPadding(0, dp(8), 0, dp(8))
+        titleView.maxLines = 1
+        titleView.ellipsize = android.text.TextUtils.TruncateAt.END
+        titleView.contentDescription = "Current scene. Tap to jump to a scene"
+        titleView.setOnClickListener { jumpToScene() }
+        head.addView(titleView)
+        val statusLine = LinearLayout(this)
+        statusLine.orientation = LinearLayout.HORIZONTAL
+        statusLine.gravity = Gravity.CENTER_VERTICAL
         dot = View(this)
         val dotBg = GradientDrawable(); dotBg.shape = GradientDrawable.OVAL; dotBg.setColor(MUTED)
         dot.background = dotBg
-        statusRow.addView(dot, LinearLayout.LayoutParams(dp(12), dp(12)))
+        statusLine.addView(dot, LinearLayout.LayoutParams(dp(10), dp(10)))
         statusView = TextView(this)
         statusView.setTextColor(MUTED)
-        statusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-        statusView.setPadding(dp(8), 0, dp(8), 0)
+        statusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        statusView.maxLines = 2
+        statusView.setPadding(dp(6), 0, 0, 0)
         statusView.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-        statusRow.addView(statusView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        sceneSpinner = Spinner(this)
-        sceneSpinner.contentDescription = "Jump to scene"
-        statusRow.addView(sceneSpinner, LinearLayout.LayoutParams(dp(150), ViewGroup.LayoutParams.WRAP_CONTENT))
-        root.addView(statusRow)
+        statusLine.addView(statusView)
+        head.addView(statusLine)
+        top.addView(head, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        timerView = TextView(this)
+        timerView.setTextColor(MUTED)
+        timerView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        timerView.setPadding(dp(8), 0, dp(8), 0)
+        timerView.contentDescription = "Time in this run"
+        top.addView(timerView)
+        menuBtn = button("Menu") { if (locked) confirmUnlock() else showMenu(menuBtn) }
+        top.addView(menuBtn)
+        root.addView(top)
 
         // Perform: touching only scrolls, a tap moves you there. Edit: a tap opens skip and wording options.
-        val modeRow = LinearLayout(this)
+        modeRow = LinearLayout(this)
         modeRow.orientation = LinearLayout.HORIZONTAL
         modeRow.setPadding(0, 0, 0, dp(8))
         performBtn = button("Perform") { setEditMode(false) }
@@ -282,6 +299,8 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
 
         setContentView(root)
         setEditMode(false)
+        applyLock()
+        handler.post(ticker)
 
         scroll.post {
             val h = scroll.height
@@ -306,15 +325,21 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
 
     private fun showMenu(anchor: View) {
         val m = PopupMenu(this, anchor)
-        m.menu.add(0, 1, 0, "Load a script")
-        m.menu.add(0, 2, 1, "Make a script (opens the script maker)")
-        m.menu.add(0, 8, 2, "Read other characters aloud").setCheckable(true).setChecked(readOn)
-        m.menu.add(0, 9, 2, "Reading aloud settings")
-        m.menu.add(0, 3, 2, "Share my screen")
-        m.menu.add(0, 5, 3, "Lines I've looked at")
-        m.menu.add(0, 6, 4, "My progress")
-        m.menu.add(0, 7, 4, "Start a new run")
-        m.menu.add(0, 4, 5, "Undo all skips and changes")
+        m.menu.add(0, 10, 0, "Jump to scene")
+        m.menu.add(0, 11, 1, "Text size")
+        m.menu.add(0, 12, 2, "Show notes").setCheckable(true).setChecked(showNotes)
+        m.menu.add(0, 8, 3, "Read other characters aloud").setCheckable(true).setChecked(readOn)
+        m.menu.add(0, 9, 4, "Reading aloud settings")
+        m.menu.add(0, 5, 5, "Lines I've looked at")
+        m.menu.add(0, 7, 6, "Start a new run")
+        m.menu.add(0, 6, 7, "My progress")
+        m.menu.add(0, 13, 8, "Lock for performance")
+        m.menu.add(0, 3, 9, "Share my screen")
+        m.menu.add(0, 14, 10, backupMenuLabel())
+        m.menu.add(0, 15, 11, "Restore from a backup")
+        m.menu.add(0, 1, 12, "Load a script")
+        m.menu.add(0, 2, 13, "Make a script (opens the script maker)")
+        m.menu.add(0, 4, 14, "Undo all skips and changes")
         m.setOnMenuItemClickListener {
             when (it.itemId) {
                 1 -> pickScript()
@@ -326,6 +351,12 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                 7 -> startNewRun()
                 8 -> setReadOn(!readOn)
                 9 -> readingSettings()
+                10 -> jumpToScene()
+                11 -> textSizeDialog()
+                12 -> { showNotes = !showNotes; prefs.edit().putBoolean("showNotes", showNotes).apply(); redrawKeepingPlace(save = false); scheduleState() }
+                13 -> setLocked(true)
+                14 -> backupNow(pickIfNeeded = true)
+                15 -> pickRestore()
             }
             true
         }
@@ -381,8 +412,17 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode != REQ_FILE || resultCode != RESULT_OK) return
-        data?.data?.let { loadFromUri(it) }
+        if (resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        when (requestCode) {
+            REQ_FILE -> loadFromUri(uri)
+            REQ_RESTORE -> restoreFrom(uri)
+            REQ_BACKUP_NEW -> {
+                try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) } catch (_: Exception) {}
+                prefs.edit().putString("backupUri", uri.toString()).apply()
+                backupNow(pickIfNeeded = true)
+            }
+        }
     }
 
     private fun loadFromUri(uri: Uri) {
@@ -403,6 +443,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     private fun saveScript() {
         val sc = script ?: return
         prefs.edit().putString("script", sc.toJson()).putInt("pos", p).apply()
+        scheduleBackup()
     }
 
     private fun useScript(sc: Script, pos: Int) {
@@ -444,6 +485,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                     sb.setSpan(RelativeSizeSpan(0.72f), cs, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                     sb.setSpan(StyleSpan(Typeface.BOLD), cs, cs + it.cue.length + 1, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
                     if (sc.skip || it.skip) strike(cs, sb.length)
+                    appendNote(sb, it.note)
                     sb.append("\n\n")
                     if (anchor < 0) anchor = cs
                 } else {
@@ -466,9 +508,16 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                         sb.append(d.w)
                         d.charEnd = sb.length
                         if (d.skipped) strike(d.charStart, d.charEnd)
+                        it.marks[d.wi]?.let { mk ->
+                            val ms = sb.length
+                            sb.append(if (mk == "breath") " \u2713" else " //")
+                            sb.setSpan(ForegroundColorSpan(MARK), ms, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            sb.setSpan(StyleSpan(Typeface.BOLD), ms, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        }
                         sb.append(' ')
                         all.add(d)
                     }
+                    appendNote(sb, it.note)
                     sb.append("\n\n")
                 }
             }
@@ -478,33 +527,47 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         text.setText(sb, TextView.BufferType.SPANNABLE)
     }
 
+    private fun appendNote(sb: SpannableStringBuilder, note: String?) {
+        if (!showNotes || note.isNullOrBlank()) return
+        sb.append("\n")
+        val ns = sb.length
+        sb.append("Note: ").append(note)
+        sb.setSpan(ForegroundColorSpan(MARK), ns, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        sb.setSpan(RelativeSizeSpan(0.65f), ns, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        sb.setSpan(StyleSpan(Typeface.ITALIC), ns, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+    }
+
     private fun setupScenes(fm: FollowModel) {
         val labels = ArrayList<String>()
         val starts = ArrayList<Int>()
-        labels.add("Jump to scene"); starts.add(-1)
         fm.script.scenes.forEachIndexed { si, sc ->
             labels.add((sc.id + " " + sc.title).trim() + if (sc.skip) " (skipped)" else "")
             starts.add(fm.posFor(si, 0, 0))
         }
-        val ad = object : ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, labels) {
-            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                val v = super.getView(position, convertView, parent) as TextView
-                v.setTextColor(MUTED); v.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f); v.maxLines = 1
-                return v
+        sceneLabels = labels
+        sceneStarts = starts
+    }
+
+    private fun jumpToScene() {
+        if (sceneLabels.isEmpty()) return
+        AlertDialog.Builder(this)
+            .setTitle("Jump to scene")
+            .setItems(sceneLabels.toTypedArray()) { _, i ->
+                tail.clear(); cancelReading(false)
+                lastArrival = sceneStarts[i]
+                setPos(sceneStarts[i], smooth = false, force = true)
             }
-        }
-        ad.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-        sceneSpinner.adapter = ad
-        sceneSpinner.setSelection(0, false)
-        sceneSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (position <= 0) return
-                tail.clear()
-                setPos(starts[position], smooth = false, force = true)
-                sceneSpinner.setSelection(0, false)
-            }
-            override fun onNothingSelected(parent: AdapterView<*>?) {}
-        }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun textSizeDialog() {
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.HORIZONTAL
+        box.setPadding(dp(20), dp(12), dp(20), dp(4))
+        box.addView(button("Smaller") { changeFont(-0.1f) }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).also { it.marginEnd = dp(8) })
+        box.addView(button("Bigger") { changeFont(0.1f) }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        AlertDialog.Builder(this).setTitle("Text size").setView(box).setPositiveButton("Done", null).show()
     }
 
     private fun wordAtChar(off: Int): DispWord? {
@@ -645,10 +708,16 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                 val skipped = w.wi in item.skipWords
                 add(if (skipped) "Don't skip \"${w.w}\"" else "Skip the word \"${w.w}\"") { edit("skipWord", si, ii, w.wi, !skipped, null) }
                 add("Start following from here") { model?.let { m -> tail.clear(); setPos(m.posFor(si, ii, w.wi)) } }
+                val mk = item.marks[w.wi]
+                if (mk != "pause") add("Add a pause mark after \"${w.w}\"") { setMark(si, ii, w.wi, "pause") }
+                if (mk != "breath") add("Add a breath mark after \"${w.w}\"") { setMark(si, ii, w.wi, "breath") }
+                if (mk != null) add("Remove the mark after \"${w.w}\"") { setMark(si, ii, w.wi, "") }
             }
             add(if (item.skip) "Don't skip this line" else "Skip this line") { edit("skipItem", si, ii, -1, !item.skip, null) }
             if (item.cue == null) add(if (item.readAloud) "Stop reading this line for me" else "Read this line aloud for me") { edit("readAloud", si, ii, -1, !item.readAloud, null) }
             add("Change the wording") { askWording(si, ii) }
+            add(if (item.note.isNullOrBlank()) "Add a note" else "Change the note") { askNote(si, ii) }
+            if (!item.note.isNullOrBlank()) add("Delete the note") { setNote(si, ii, "") }
             if (item.looked > 0) add("Clear the \"looked\" mark (${item.looked})") { setLooked(si, ii, 0) }
             if (item.orig != null) add("Put back the original wording") { edit("restore", si, ii, -1, true, null) }
         }
@@ -767,7 +836,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         if (u != null) { val it = sc.scenes[u.sceneIdx].items[u.itemIdx]; if (it.readAloud) { parts.add(ME to it.t); after = u.end } }
         if (parts.isEmpty()) return
         val firstAnchor = if (fp + 1 < flat.size) charFor(flat[fp + 1][0], flat[fp + 1][1], -1) ?: -1 else -1
-        speakBlock(parts, firstAnchor, after)
+        speakBlock(parts, firstAnchor, after, markWaitBefore(fp, flat))
     }
 
     /** A tap on another character's line: go there and read from it. */
@@ -790,7 +859,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         speakBlock(parts, anchor, after)
     }
 
-    private fun speakBlock(parts: List<Pair<String, String>>, anchorChar: Int, after: Int) {
+    private fun speakBlock(parts: List<Pair<String, String>>, anchorChar: Int, after: Int, leadMs: Long = 0L) {
         val t = tts
         if (!ttsReady || t == null || parts.isEmpty()) {
             if (parts.isNotEmpty()) setStatus("Couldn't read aloud: the phone's text-to-speech isn't working", false)
@@ -804,6 +873,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         afterReadPos = after
         val rate = prefs.getFloat("rate", 1f)
         val gap = prefs.getInt("gap", 500).toLong()
+        if (leadMs > 0) t.playSilentUtterance(leadMs, TextToSpeech.QUEUE_ADD, "b$id-lead")
         parts.forEachIndexed { i, (who, words) ->
             if (gap > 0) t.playSilentUtterance(gap, TextToSpeech.QUEUE_ADD, "b$id-gap$i")
             voiceFor(who)?.let { v -> try { t.setVoice(v) } catch (_: Exception) {} }
@@ -917,6 +987,197 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         }
     }
 
+    // ---------------- marks and notes ----------------
+    private fun setMark(si: Int, ii: Int, wi: Int, kind: String) {
+        if (locked) { toast("The script is locked for performance"); return }
+        val item = script?.scenes?.getOrNull(si)?.items?.getOrNull(ii) ?: return
+        if (kind == "pause" || kind == "breath") item.marks[wi] = kind else item.marks.remove(wi)
+        redrawKeepingPlace()
+    }
+
+    private fun setNote(si: Int, ii: Int, note: String) {
+        if (locked) { toast("The script is locked for performance"); return }
+        val item = script?.scenes?.getOrNull(si)?.items?.getOrNull(ii) ?: return
+        item.note = note.trim().ifBlank { null }
+        redrawKeepingPlace()
+    }
+
+    private fun askNote(si: Int, ii: Int) {
+        val item = script?.scenes?.getOrNull(si)?.items?.getOrNull(ii) ?: return
+        val box = EditText(this)
+        box.setText(item.note ?: "")
+        box.hint = "For example: turn to face the panel"
+        box.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        val wrap = LinearLayout(this); wrap.setPadding(dp(20), dp(8), dp(20), 0); wrap.addView(box, LinearLayout.LayoutParams(-1, -2))
+        AlertDialog.Builder(this)
+            .setTitle("Note on this line")
+            .setView(wrap)
+            .setPositiveButton("Save") { _, _ -> setNote(si, ii, box.text.toString()) }
+            .setNegativeButton("Cancel", null)
+            .show()
+        if (!showNotes) toast("Notes are hidden. Turn on \"Show notes\" in the Menu to see them.")
+    }
+
+    /** How long to wait before reading the next character, if your line ends on a mark. */
+    private fun markWaitBefore(flatIdx: Int, flat: List<IntArray>): Long {
+        if (flatIdx < 0 || flatIdx >= flat.size) return 0L
+        val item = script?.scenes?.getOrNull(flat[flatIdx][0])?.items?.getOrNull(flat[flatIdx][1]) ?: return 0L
+        if (item.cue != null) return 0L
+        val last = item.words().size - 1
+        return when (item.marks[last]) { "pause" -> 2000L; "breath" -> 1000L; else -> 0L }
+    }
+
+    // ---------------- lock for performance ----------------
+    private fun setLocked(on: Boolean) {
+        locked = on
+        prefs.edit().putBoolean("locked", on).apply()
+        if (on) setEditMode(false)
+        applyLock()
+        toast(if (on) "Locked. Tap \"Locked\" at the top to unlock." else "Unlocked")
+        scheduleState()
+    }
+
+    private fun applyLock() {
+        modeRow.visibility = if (locked) View.GONE else View.VISIBLE
+        menuBtn.text = if (locked) "Locked" else "Menu"
+        menuBtn.contentDescription = if (locked) "Locked for performance. Tap to unlock" else "Menu"
+    }
+
+    private fun confirmUnlock() {
+        AlertDialog.Builder(this)
+            .setTitle("Unlock the script?")
+            .setMessage("Editing and the Menu come back.")
+            .setPositiveButton("Unlock") { _, _ -> setLocked(false) }
+            .setNegativeButton("Stay locked", null)
+            .show()
+    }
+
+    // ---------------- run timer ----------------
+    private val ticker = object : Runnable {
+        override fun run() {
+            handler.postDelayed(this, 1000)
+            if (script == null || paused || (speech == null && readingBlock == 0)) { showTimer(); return }
+            val fm = model ?: return
+            val r = currentRun()
+            r.put("secs", r.optInt("secs", 0) + 1)
+            fm.unitAt(minOf(p, fm.E.size - 1))?.let { u ->
+                val st = r.optJSONObject("sceneSecs") ?: JSONObject().also { r.put("sceneSecs", it) }
+                val k = sceneKey(u.sceneIdx)
+                st.put(k, st.optInt(k, 0) + 1)
+                val scs = r.optJSONObject("scenes") ?: JSONObject().also { r.put("scenes", it) }
+                if (!scs.has(k)) scs.put(k, 0)
+            }
+            r.put("end", System.currentTimeMillis())
+            val now = System.currentTimeMillis()
+            if (now - runsSavedAt > 10000) { prefs.edit().putString("runs", runs.toString()).apply(); runsSavedAt = now; scheduleBackup() }
+            showTimer()
+        }
+    }
+
+    private fun clock(secs: Int): String = if (secs >= 3600) "%d:%02d:%02d".format(secs / 3600, secs / 60 % 60, secs % 60) else "%d:%02d".format(secs / 60, secs % 60)
+
+    private fun showTimer() {
+        val last = if (runs.length() > 0) runs.optJSONObject(runs.length() - 1) else null
+        timerView.text = if (last == null) "" else clock(last.optInt("secs", 0))
+    }
+
+    // ---------------- backup to Google Drive (or anywhere) ----------------
+    private fun backupMenuLabel(): String {
+        val at = prefs.getLong("backupAt", 0L)
+        if (prefs.getString("backupUri", null) == null) return "Back up to Google Drive"
+        if (prefs.getBoolean("backupFailed", false)) return "Back up now (last backup failed)"
+        val mins = (System.currentTimeMillis() - at) / 60000
+        return "Back up now (last: " + when { at == 0L -> "never"; mins < 1 -> "just now"; mins < 60 -> "$mins min ago"; mins < 1440 -> "${mins / 60} hours ago"; else -> "${mins / 1440} days ago" } + ")"
+    }
+
+    private fun backupJson(): String {
+        val o = JSONObject()
+        o.put("app", "LinesFollow"); o.put("version", 1); o.put("savedAt", System.currentTimeMillis())
+        script?.let { o.put("script", JSONObject(it.toJson())) }
+        o.put("pos", p)
+        o.put("runs", runs)
+        val settings = JSONObject()
+        for ((k, v) in prefs.all) {
+            if (k in setOf("script", "runs", "pos", "room", "key", "shareLocal", "shareOnline", "sentLink", "backupUri", "backupAt", "backupFailed")) continue
+            when (v) { is Boolean, is Int, is Long, is Float, is String -> settings.put(k, v) }
+        }
+        o.put("settings", settings)
+        return o.toString()
+    }
+
+    private val backupTask = Runnable { backupNow(pickIfNeeded = false) }
+    private fun scheduleBackup() {
+        if (prefs.getString("backupUri", null) == null) return
+        handler.removeCallbacks(backupTask)
+        handler.postDelayed(backupTask, 60000)
+    }
+
+    private fun backupNow(pickIfNeeded: Boolean) {
+        val uriS = prefs.getString("backupUri", null)
+        if (uriS == null) {
+            if (!pickIfNeeded) return
+            toast("Choose Google Drive in the list, then a folder, and save. After that it updates by itself.")
+            val i = Intent(Intent.ACTION_CREATE_DOCUMENT)
+            i.addCategory(Intent.CATEGORY_OPENABLE)
+            i.type = "application/json"
+            i.putExtra(Intent.EXTRA_TITLE, "Lines Follow backup.json")
+            try { startActivityForResult(i, REQ_BACKUP_NEW) } catch (e: Exception) { toast("Couldn't open the file picker") }
+            return
+        }
+        val data = backupJson().toByteArray(Charsets.UTF_8)
+        val uri = Uri.parse(uriS)
+        thread {
+            var ok = false
+            for (mode in arrayOf("wt", "rwt", "w")) {
+                try { contentResolver.openOutputStream(uri, mode)?.use { it.write(data) }; ok = true; break } catch (_: Exception) {}
+            }
+            runOnUiThread {
+                prefs.edit().putBoolean("backupFailed", !ok).apply { if (ok) putLong("backupAt", System.currentTimeMillis()) }.apply()
+                if (pickIfNeeded) toast(if (ok) "Backed up" else "Backup failed. Check you're online, or choose \"Back up\" again.")
+            }
+        }
+    }
+
+    private fun pickRestore() {
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+        i.addCategory(Intent.CATEGORY_OPENABLE)
+        i.type = "*/*"
+        try { startActivityForResult(i, REQ_RESTORE) } catch (e: Exception) { toast("Couldn't open the file picker") }
+    }
+
+    private fun restoreFrom(uri: Uri) {
+        try {
+            val o = JSONObject(String(contentResolver.openInputStream(uri)!!.use { it.readBytes() }, Charsets.UTF_8))
+            if (o.optString("app") != "LinesFollow") { toast("That isn't a Lines Follow backup"); return }
+            AlertDialog.Builder(this)
+                .setTitle("Restore this backup?")
+                .setMessage("It replaces the script, edits, marks, notes, progress and settings on this phone.")
+                .setPositiveButton("Restore") { _, _ ->
+                    val e = prefs.edit()
+                    o.optJSONObject("settings")?.let { st -> for (k in st.keys()) when (val v = st.get(k)) {
+                        is Boolean -> e.putBoolean(k, v); is Int -> e.putInt(k, v); is Long -> e.putLong(k, v)
+                        is Double -> e.putFloat(k, v.toFloat()); is String -> e.putString(k, v) } }
+                    o.optJSONArray("runs")?.let { e.putString("runs", it.toString()) }
+                    o.optJSONObject("script")?.let { e.putString("script", it.toString()) }
+                    e.putInt("pos", o.optInt("pos", 0))
+                    e.apply()
+                    runs = try { JSONArray(prefs.getString("runs", "[]")) } catch (_: Exception) { JSONArray() }
+                    fontScale = prefs.getFloat("fontScale", 1f); applyFont()
+                    showLevel = prefs.getInt("show", 0); updateShowBtn()
+                    readOn = prefs.getBoolean("readOn", false)
+                    showNotes = prefs.getBoolean("showNotes", true)
+                    locked = prefs.getBoolean("locked", false); applyLock()
+                    loadSavedScript()
+                    restartListening()
+                    toast("Restored")
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        } catch (e: Exception) {
+            toast("Couldn't read that backup")
+        }
+    }
+
     // ---------------- show less of the script ----------------
     private val SHOW_NAMES = arrayOf("Whole script", "3 lines", "1 line", "A few words", "1 word")
 
@@ -1001,7 +1262,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         sc.put(k, sc.optInt(k, 0) + looks)
         r.put("end", System.currentTimeMillis())
         val now = System.currentTimeMillis()
-        if (looks > 0 || now - runsSavedAt > 10000) { prefs.edit().putString("runs", runs.toString()).apply(); runsSavedAt = now }
+        if (looks > 0 || now - runsSavedAt > 10000) { prefs.edit().putString("runs", runs.toString()).apply(); runsSavedAt = now; scheduleBackup() }
     }
 
     private fun startNewRun() {
@@ -1047,6 +1308,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
             for (r in recent) { val m = r.optJSONObject("scenes")!!; var t = 0; for (k in m.keys()) t += m.optInt(k); cell(totals, t, r) }
             box.addView(totals)
             label("Latest run: " + fmt.format(java.util.Date(recent.last().optLong("start"))), 12f, MUTED)
+            label("Run times, oldest first: " + recent.joinToString(", ") { clock(it.optInt("secs", 0)) }, 12f, MUTED)
             for (si in sc.scenes.indices) {
                 val k = sceneKey(si)
                 if (recent.none { it.optJSONObject("scenes")?.has(k) == true }) continue
@@ -1055,6 +1317,8 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                 val seen = ArrayList<Int>()
                 for (r in recent) { val m = r.optJSONObject("scenes")!!; val n = if (m.has(k)) m.optInt(k) else null; if (n != null) seen.add(n); cell(row, n, r) }
                 box.addView(row)
+                val times = recent.mapNotNull { r -> r.optJSONObject("sceneSecs")?.let { st -> if (st.has(k)) st.optInt(k) else null } }.filter { it > 0 }
+                if (times.isNotEmpty()) label("Time: " + clock(times.last()) + (if (times.size >= 2) " last run (first: ${clock(times.first())})" else ""), 12f, MUTED)
                 if (seen.size >= 2) label(if (seen.last() < seen.first()) "Getting there: ${seen.first()} looks at first, ${seen.last()} last time"
                     else if (seen.last() == 0 && seen.first() == 0) "Solid every time" else "${seen.first()} looks at first, ${seen.last()} last time", 12f, MUTED)
             }
@@ -1093,7 +1357,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         redrawKeepingPlace()
     }
 
-    private fun redrawKeepingPlace() {
+    private fun redrawKeepingPlace(save: Boolean = true) {
         val fm = model ?: return
         val y = scroll.scrollY
         val keep = p
@@ -1101,7 +1365,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         p = -1
         setPos(keep, smooth = false, force = false)
         text.post { scroll.scrollTo(0, y) }
-        saveScript()
+        if (save) saveScript()
         broadcastScript()
     }
 
@@ -1141,6 +1405,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
 
     /** One place for every change to the script, from this screen or from a remote page. */
     private fun edit(op: String, si: Int, ii: Int, wi: Int, value: Boolean, newText: String?) {
+        if (locked) { toast("The script is locked for performance"); return }
         val sc = script ?: return
         val fm = model ?: return
         val keep = fm.refFor(p)
@@ -1202,6 +1467,8 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         o.put("font", fontScale.toDouble())
         o.put("show", showLevel)
         o.put("readOn", readOn)
+        o.put("locked", locked)
+        o.put("showNotes", showNotes)
         o.put("status", statusText)
         o.put("live", statusLive)
         o.put("title", titleView.text.toString())
@@ -1255,6 +1522,8 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                     "scroll" -> { val r = ref("ref") ?: return@runOnUiThread
                         charFor(r[0], r.getOrElse(1) { -1 }, r.getOrElse(2) { -1 })?.let { scrollToChar(it, true) } }
                     "looked" -> markLooked()
+                    "mark" -> setMark(o.optInt("si", -1), o.optInt("ii", -1), o.optInt("wi", -1), o.optString("kind"))
+                    "note" -> setNote(o.optInt("si", -1), o.optInt("ii", -1), o.optString("t"))
                     "show" -> setShow(o.optInt("level", 0))
                     "read" -> setReadOn(o.optBoolean("value", !readOn))
                     "unlook" -> setLooked(o.optInt("si", -1), o.optInt("ii", -1), 0)
@@ -1400,6 +1669,49 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     private fun hasMic(): Boolean =
         Build.VERSION.SDK_INT < 23 || checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
+    /**
+     * Reads the microphone in tenth-of-a-second chunks and feeds the recogniser,
+     * so your place updates about twice as often as with Vosk's own helper.
+     */
+    inner class MicLoop(private val rec: Recognizer) {
+        @Volatile private var running = true
+        private var thread: Thread? = null
+
+        @SuppressLint("MissingPermission")
+        fun start(): Boolean {
+            val rate = 16000
+            val min = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            val ar = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, rate, AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT, max(min, rate * 2))
+            if (ar.state != AudioRecord.STATE_INITIALIZED) { ar.release(); return false }
+            ar.startRecording()
+            thread = Thread {
+                val buf = ShortArray(rate / 10)
+                try {
+                    while (running) {
+                        val n = ar.read(buf, 0, buf.size)
+                        if (n <= 0) continue
+                        val done = rec.acceptWaveForm(buf, n)
+                        val res = if (done) rec.result else rec.partialResult
+                        handler.post { if (running) { if (done) onResult(res) else onPartialResult(res) } }
+                    }
+                } catch (e: Exception) {
+                    handler.post { if (running) onError(e) }
+                } finally {
+                    try { ar.stop() } catch (_: Exception) {}
+                    ar.release()
+                }
+            }
+            thread?.start()
+            return true
+        }
+
+        fun stop() {
+            running = false
+            try { thread?.join(600) } catch (_: Exception) {}
+        }
+    }
+
     private fun startListening() {
         val fm = model ?: return
         val vm = voskModel ?: return
@@ -1411,10 +1723,10 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         try {
             val rec = Recognizer(vm, 16000f, fm.grammarJson())
             recognizer = rec
-            val s = SpeechService(rec, 16000f)
-            speech = s
+            val m = MicLoop(rec)
+            if (!m.start()) { setStatus("Couldn't start the microphone", false); stopListening(); return }
+            speech = m
             lastPartial = ""
-            s.startListening(this)
             setStatus("Listening. It moves when you speak.", true)
         } catch (e: Exception) {
             setStatus("Couldn't start the microphone: ${e.message}", false)
@@ -1424,7 +1736,6 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
 
     private fun stopListening() {
         try { speech?.stop() } catch (_: Exception) {}
-        try { speech?.shutdown() } catch (_: Exception) {}
         speech = null
         try { recognizer?.close() } catch (_: Exception) {}
         recognizer = null
@@ -1494,6 +1805,8 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
 
     override fun onStop() {
         super.onStop()
+        prefs.edit().putString("runs", runs.toString()).apply()
+        if (prefs.getString("backupUri", null) != null) { handler.removeCallbacks(backupTask); backupNow(pickIfNeeded = false) }
         cancelReading(false)
         visible = false
         stopListening()
