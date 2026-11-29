@@ -26,13 +26,16 @@ jobs:
         with:
           gradle-version: "8.7"
 
-      - name: Download the offline speech model
+      - name: Publish the speech model once (the app downloads it on first launch)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          curl -fsSL -o model.zip https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
-          unzip -q model.zip
-          mkdir -p android/app/src/main/assets
-          rm -rf android/app/src/main/assets/model
-          mv vosk-model-small-en-us-0.15 android/app/src/main/assets/model
+          if ! gh release view speech-model --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            curl -fsSL -o vosk-model-en-us-0.22-lgraph.zip https://alphacephei.com/vosk/models/vosk-model-en-us-0.22-lgraph.zip
+            unzip -l vosk-model-en-us-0.22-lgraph.zip | tail -3
+            gh release create speech-model vosk-model-en-us-0.22-lgraph.zip --repo "$GITHUB_REPOSITORY" \
+              --title "Speech model (downloaded once by the app)" --notes "Used by Lines Follow. You don't need to download this yourself." --latest=false
+          fi
 
       - name: Add the remote control page
         run: |

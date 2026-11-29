@@ -161,9 +161,13 @@ object Words {
         return p[n]
     }
 
+    /** Script word -> words the recogniser has repeatedly heard instead, for this person's voice. */
+    val learned = HashMap<String, MutableSet<String>>()
+
     /** a = expected script word, b = heard word. */
     fun eq(a: String, b: String): Boolean {
         if (a == b) return true
+        if (learned[a]?.contains(b) == true) return true
         if (a.isEmpty() || b.isEmpty()) return false
         if (b.contains('*') && b[0] == a[0]) return true
         if (a.length >= 4 && b.length >= 4 && 1.0 - lev(a, b).toDouble() / max(a.length, b.length) >= 0.75) return true
@@ -285,6 +289,63 @@ class FollowModel(val script: Script) {
             }
         }
         return E.size
+    }
+
+    /** Every followed word in the recogniser's spelling, with the cursor position it starts at. */
+    private val vocabSeq: List<Pair<Int, String>> by lazy {
+        val out = ArrayList<Pair<Int, String>>()
+        for (u in units) for (d in u.disp) if (!d.skipped && d.from < d.to) for (v in Words.vocab(d.w)) out.add(d.from to v)
+        out
+    }
+
+    /**
+     * What the recogniser should listen for: the script's own 2- and 4-word phrases around the cursor
+     * (so it prefers your actual lines, in order), plus every single word in the script (so jumps still work).
+     */
+    fun windowGrammar(p: Int, back: Int = 40, ahead: Int = 400): String {
+        val set = LinkedHashSet<String>()
+        val win = vocabSeq.filter { it.first >= p - back && it.first <= p + ahead }.map { it.second }
+        for (n in intArrayOf(4, 2)) for (i in 0..win.size - n) set.add(win.subList(i, i + n).joinToString(" "))
+        for (v in vocabSeq) set.add(v.second)
+        val arr = JSONArray()
+        for (w in set) arr.put(w)
+        arr.put("[unk]")
+        return arr.toString()
+    }
+
+    /** Whole lines of yours from the cursor on, as hints for Android's own recogniser. */
+    fun linesAhead(p: Int, count: Int = 40): ArrayList<String> {
+        val out = ArrayList<String>()
+        for (u in units) { if (u.end <= p || u.start == u.end) continue; out.add(u.text); if (out.size >= count) break }
+        return out
+    }
+
+    /**
+     * Lines up what was heard with the script words it covered, and returns the words that came out
+     * differently (script word to heard word), for learning this person's voice.
+     */
+    fun mishearings(heard: List<String>, from: Int, to: Int): List<Pair<String, String>> {
+        if (from < 0 || to > E.size || to <= from || heard.isEmpty() || to - from > heard.size + 6) return emptyList()
+        val exp = E.subList(from, to)
+        val n = exp.size; val m = heard.size
+        val dp = Array(n + 1) { IntArray(m + 1) }
+        for (i in 0..n) dp[i][0] = i
+        for (j in 0..m) dp[0][j] = j
+        for (i in 1..n) for (j in 1..m) dp[i][j] = minOf(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + (if (Words.eq(exp[i - 1], heard[j - 1])) 0 else 1))
+        // too different overall to trust
+        if (dp[n][m] > maxOf(2, n / 3)) return emptyList()
+        val out = ArrayList<Pair<String, String>>()
+        var i = n; var j = m
+        while (i > 0 && j > 0) {
+            val same = Words.eq(exp[i - 1], heard[j - 1])
+            if (dp[i][j] == dp[i - 1][j - 1] + (if (same) 0 else 1)) {
+                val e = exp[i - 1]; val h = heard[j - 1]
+                // ignore split or joined words ("washouts" heard as "wash outs"): not a mishearing
+                if (!same && e.length >= 2 && h.length >= 2 && !e.contains(h) && !h.contains(e)) out.add(e to h)
+                i--; j--
+            } else if (dp[i][j] == dp[i - 1][j] + 1) i-- else j--
+        }
+        return out
     }
 
     /** The word the cursor is on, as (scene, item, word), or null at the end. */

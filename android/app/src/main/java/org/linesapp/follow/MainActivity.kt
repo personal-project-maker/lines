@@ -3,6 +3,9 @@ package org.linesapp.follow
 import android.Manifest
 import android.annotation.SuppressLint
 import android.media.AudioDeviceInfo
+import android.net.ConnectivityManager
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -95,6 +98,10 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     private var alwaysFedPos = -1     // place we already gave an always-feed at
     private var feedCounter = 0
     private var blockStartedAt = 0L
+    private var grammarCenter = -1000
+    private var uttStart = -1
+    private var engine = "vosk"          // "vosk" (built-in) or "android" (the phone's own recogniser)
+    private var modelAsked = false
     private val FEED_PAUSE_MS = 4000L
     private val REQ_BACKUP_NEW = 3
     private val REQ_RESTORE = 4
@@ -113,7 +120,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
 
     private var voskModel: Model? = null
     private var recognizer: Recognizer? = null
-    private var speech: MicLoop? = null
+    private var speech: Mic? = null
     private var paused = false
     private var visible = false
 
@@ -157,6 +164,8 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         readOn = prefs.getBoolean("readOn", false)
         showNotes = prefs.getBoolean("showNotes", true)
         locked = prefs.getBoolean("locked", false)
+        engine = prefs.getString("engine", "vosk") ?: "vosk"
+        loadLearned()
         runs = try { JSONArray(prefs.getString("runs", "[]")) } catch (e: Exception) { JSONArray() }
         local = LocalServer(this, this)
         val room = prefs.getString("room", null)
@@ -345,6 +354,8 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         m.menu.add(0, 7, 6, "Start a new run")
         m.menu.add(0, 6, 7, "My progress")
         m.menu.add(0, 13, 8, "Lock for performance")
+        m.menu.add(0, 16, 9, "Speech recogniser")
+        m.menu.add(0, 17, 9, "Forget what it's learned about my voice")
         m.menu.add(0, 3, 9, "Share my screen")
         m.menu.add(0, 14, 10, backupMenuLabel())
         m.menu.add(0, 15, 11, "Restore from a backup")
@@ -368,6 +379,8 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                 13 -> setLocked(true)
                 14 -> backupNow(pickIfNeeded = true)
                 15 -> pickRestore()
+                16 -> chooseEngine()
+                17 -> forgetLearned()
             }
             true
         }
@@ -642,7 +655,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         var target = now?.charStart ?: sp.length
         if (u != null && p == u.start && u.anchorChar >= 0) target = u.anchorChar
         if (moved || force) scrollToChar(target, smooth)
-        if (moved) { lastMoveAt = System.currentTimeMillis(); checkAlwaysFeed() }
+        if (moved) { lastMoveAt = System.currentTimeMillis(); checkAlwaysFeed(); maybeUpdateGrammar() }
         scheduleState()
         if (read && readOn && p != lastArrival) maybeRead()
     }
@@ -694,7 +707,8 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         val fm = model ?: return
         if (paused) return
         val h = Words.toks(raw.replace("[unk]", " ")).filter { it !in Words.FILLER }
-        if (h.isEmpty()) return
+        if (h.isEmpty()) { if (final) uttStart = -1; return }
+        if (uttStart < 0) uttStart = p
         val T: List<String>
         if (final) {
             tail.addAll(h)
@@ -705,6 +719,11 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         }
         val np = fm.locate(T, p)
         if (np != null) setPos(np, read = true)
+        if (final) {
+            // what you said in this phrase, against the script it covered: learn repeated mishearings
+            if (p > uttStart && uttStart >= 0) learn(fm.mishearings(h, uttStart, p))
+            uttStart = -1
+        }
         // You paused with at most two words of the line left unheard: treat the line as finished,
         // so the next character's line can be read without waiting for a word the phone missed.
         if (final && readOn && readingBlock == 0) {
@@ -1251,7 +1270,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
             if ((!speaking && now - blockStartedAt > 4000) || now - blockStartedAt > 120000) blockDone("b$readingBlock-end")
             return
         }
-        if (!paused && visible && model != null && voskModel != null && speech == null && hasMic()) startListening()
+        if (!paused && visible && model != null && (voskModel != null || engine == "android") && speech == null && hasMic()) startListening()
     }
 
     private fun clock(secs: Int): String = if (secs >= 3600) "%d:%02d:%02d".format(secs / 3600, secs / 60 % 60, secs % 60) else "%d:%02d".format(secs / 60, secs % 60)
@@ -1807,12 +1826,22 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     }
 
     // ---------------- speech (Vosk, fully offline) ----------------
+    // ---------------- the speech model: downloaded once, kept across app updates ----------------
+    private val MODEL_DIR = "vosk-en-us-0.22-lgraph"
+    private val MODEL_URLS = listOf(
+        "https://github.com/personal-project-maker/lines/releases/download/speech-model/vosk-model-en-us-0.22-lgraph.zip",
+        "https://alphacephei.com/vosk/models/vosk-model-en-us-0.22-lgraph.zip")
+
+    private fun modelDir() = File(filesDir, MODEL_DIR)
+    private fun modelReady() = File(modelDir(), ".complete").exists()
+
     private fun loadSpeechModel() {
-        setStatus("Getting the speech model ready (first time takes a moment)...", false)
+        if (!modelReady()) { offerModelDownload(); return }
+        setStatus("Getting the speech model ready...", false)
         thread {
             try {
-                val dir = unpackModel()
-                val m = Model(dir.absolutePath)
+                File(filesDir, "model").let { old -> if (old.exists()) old.deleteRecursively() } // the old small model
+                val m = Model(modelDir().absolutePath)
                 runOnUiThread {
                     voskModel = m
                     if (model != null) setStatus("Ready", false)
@@ -1824,30 +1853,134 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         }
     }
 
-    private fun unpackModel(): File {
-        val target = File(filesDir, "model")
-        val marker = File(target, ".stamp")
-        val stamp = packageManager.getPackageInfo(packageName, 0).lastUpdateTime.toString()
-        if (marker.exists() && marker.readText() == stamp) return target
-        target.deleteRecursively()
-        copyAssets("model", target)
-        marker.writeText(stamp)
-        return target
+    private fun offerModelDownload() {
+        if (modelAsked) return
+        modelAsked = true
+        val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+        if (cm.isActiveNetworkMetered) {
+            AlertDialog.Builder(this)
+                .setTitle("Download the speech model?")
+                .setMessage("Lines Follow needs its speech model once (about 130MB). You're on mobile data. Download now, or wait for Wi-Fi?")
+                .setPositiveButton("Download now") { _, _ -> downloadModel() }
+                .setNegativeButton("Wait for Wi-Fi") { _, _ -> modelAsked = false; setStatus("Speech model not downloaded yet. It will ask again when you reopen the app.", false) }
+                .setCancelable(false)
+                .show()
+        } else downloadModel()
     }
 
-    private fun copyAssets(path: String, dest: File) {
-        val list = assets.list(path) ?: emptyArray()
-        if (list.isEmpty()) {
-            dest.parentFile?.mkdirs()
-            try {
-                assets.open(path).use { input -> FileOutputStream(dest).use { input.copyTo(it) } }
-            } catch (e: Exception) {
-                dest.mkdirs()
+    private fun downloadModel() {
+        setStatus("Downloading the speech model (one time only)...", false)
+        thread {
+            var lastErr = ""
+            for (url in MODEL_URLS) {
+                try {
+                    val tmp = File(cacheDir, "model.zip")
+                    var conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+                    conn.instanceFollowRedirects = true
+                    conn.connectTimeout = 20000; conn.readTimeout = 30000
+                    // follow redirects by hand too (some hosts change domain)
+                    var hops = 0
+                    while (conn.responseCode in 300..399 && hops < 5) {
+                        val loc = conn.getHeaderField("Location") ?: break
+                        conn.disconnect(); conn = java.net.URL(loc).openConnection() as java.net.HttpURLConnection
+                        conn.connectTimeout = 20000; conn.readTimeout = 30000; hops++
+                    }
+                    if (conn.responseCode != 200) throw Exception("server said ${conn.responseCode}")
+                    val total = conn.contentLengthLong
+                    var got = 0L; var lastPct = -1
+                    conn.inputStream.use { input -> FileOutputStream(tmp).use { out ->
+                        val buf = ByteArray(65536)
+                        while (true) {
+                            val n = input.read(buf); if (n < 0) break
+                            out.write(buf, 0, n); got += n
+                            if (total > 0) { val pct = (got * 100 / total).toInt(); if (pct != lastPct) { lastPct = pct
+                                runOnUiThread { setStatus("Downloading the speech model (one time only): $pct%", false) } } }
+                        }
+                    } }
+                    runOnUiThread { setStatus("Unpacking the speech model...", false) }
+                    val dest = modelDir(); val work = File(filesDir, "$MODEL_DIR.part")
+                    work.deleteRecursively(); work.mkdirs()
+                    java.util.zip.ZipInputStream(java.io.BufferedInputStream(java.io.FileInputStream(tmp))).use { z ->
+                        while (true) {
+                            val e = z.nextEntry ?: break
+                            // drop the zip's top folder
+                            val rel = e.name.substringAfter('/', "")
+                            if (rel.isEmpty() || rel.contains("..")) continue
+                            val f = File(work, rel)
+                            if (e.isDirectory) f.mkdirs() else { f.parentFile?.mkdirs(); FileOutputStream(f).use { z.copyTo(it) } }
+                        }
+                    }
+                    tmp.delete()
+                    dest.deleteRecursively()
+                    if (!work.renameTo(dest)) throw Exception("couldn't save the model")
+                    File(dest, ".complete").writeText("ok")
+                    runOnUiThread { loadSpeechModel() }
+                    return@thread
+                } catch (e: Throwable) {
+                    lastErr = e.message ?: e.javaClass.simpleName
+                }
             }
-        } else {
-            dest.mkdirs()
-            for (name in list) copyAssets("$path/$name", File(dest, name))
+            runOnUiThread {
+                modelAsked = false
+                setStatus("Couldn't download the speech model ($lastErr). Check the internet and reopen the app.", false)
+            }
         }
+    }
+
+    // ---------------- learning your voice ----------------
+    /** Counts of (script word, heard word); two or more means it's accepted from then on. */
+    private var learnedCounts = JSONObject()
+
+    private fun loadLearned() {
+        learnedCounts = try { JSONObject(prefs.getString("learned", "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
+        Words.learned.clear()
+        for (e in learnedCounts.keys()) { val hs = learnedCounts.optJSONObject(e) ?: continue
+            for (h in hs.keys()) if (hs.optInt(h) >= 2) Words.learned.getOrPut(e) { HashSet() }.add(h) }
+    }
+
+    private fun learn(pairs: List<Pair<String, String>>) {
+        if (pairs.isEmpty()) return
+        for ((e, h) in pairs) {
+            val hs = learnedCounts.optJSONObject(e) ?: JSONObject().also { learnedCounts.put(e, it) }
+            val n = hs.optInt(h, 0) + 1
+            hs.put(h, n)
+            if (n >= 2) Words.learned.getOrPut(e) { HashSet() }.add(h)
+        }
+        prefs.edit().putString("learned", learnedCounts.toString()).apply()
+    }
+
+    private fun forgetLearned() {
+        val n = Words.learned.values.sumOf { it.size }
+        AlertDialog.Builder(this)
+            .setTitle("Forget what it's learned?")
+            .setMessage(if (n == 0) "It hasn't learned anything yet." else "It has learned $n words the recogniser tends to hear differently in your voice. Forgetting them starts again from scratch.")
+            .setPositiveButton("Forget") { _, _ -> learnedCounts = JSONObject(); Words.learned.clear(); prefs.edit().remove("learned").apply(); toast("Forgotten") }
+            .setNegativeButton("Keep", null)
+            .show()
+    }
+
+    // ---------------- which recogniser ----------------
+    private fun chooseEngine() {
+        val names = arrayOf("Built-in (offline, listens for your script)", "Android's own (Samsung/Google, offline if the language is downloaded)")
+        AlertDialog.Builder(this)
+            .setTitle("Speech recogniser")
+            .setSingleChoiceItems(names, if (engine == "android") 1 else 0) { d, which ->
+                engine = if (which == 1) "android" else "vosk"
+                prefs.edit().putString("engine", engine).apply()
+                d.dismiss()
+                stopListening(); startListening()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /** Keeps the recogniser listening for the stretch of script around you. */
+    private fun maybeUpdateGrammar() {
+        val fm = model ?: return
+        if (kotlin.math.abs(p - grammarCenter) < 120) return
+        grammarCenter = p
+        (speech as? MicLoop)?.pendingGrammar = fm.windowGrammar(p)
+        (speech as? AndroidLoop)?.bias = fm.linesAhead(p)
     }
 
     private fun hasMic(): Boolean =
@@ -1857,8 +1990,12 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
      * Reads the microphone in tenth-of-a-second chunks and feeds the recogniser,
      * so your place updates about twice as often as with Vosk's own helper.
      */
-    inner class MicLoop(private val rec: Recognizer) {
+    interface Mic { fun stop() }
+
+    inner class MicLoop(private val rec: Recognizer) : Mic {
         @Volatile private var running = true
+        /** A new phrase list to switch to at the next pause in speech. */
+        @Volatile var pendingGrammar: String? = null
         private var thread: Thread? = null
 
         @SuppressLint("MissingPermission")
@@ -1878,6 +2015,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                         if (n == 0) continue
                         val done = rec.acceptWaveForm(buf, n)
                         val res = if (done) rec.result else rec.partialResult
+                        if (done) pendingGrammar?.let { g -> pendingGrammar = null; try { rec.setGrammar(g) } catch (_: Throwable) {} }
                         handler.post { if (running) { if (done) onResult(res) else onPartialResult(res) } }
                     }
                 } catch (e: Exception) {
@@ -1891,22 +2029,99 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
             return true
         }
 
-        fun stop() {
+        override fun stop() {
             running = false
             try { thread?.join(600) } catch (_: Exception) {}
         }
     }
 
+    /** Android's own recogniser, restarted after each phrase so it keeps listening. */
+    inner class AndroidLoop : Mic {
+        private var sr: SpeechRecognizer? = null
+        @Volatile private var running = true
+        var bias: ArrayList<String> = ArrayList()
+
+        fun start(): Boolean {
+            if (Build.VERSION.SDK_INT < 31) return false
+            if (!SpeechRecognizer.isOnDeviceRecognitionAvailable(this@MainActivity)) return false
+            val r = SpeechRecognizer.createOnDeviceSpeechRecognizer(this@MainActivity)
+            sr = r
+            r.setRecognitionListener(object : android.speech.RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {}
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {}
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val t = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: return
+                    if (running) onPartialResult(JSONObject().put("partial", t).toString())
+                }
+                override fun onResults(results: Bundle?) {
+                    val t = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
+                    if (running) { onResult(JSONObject().put("text", t).toString()); listen() }
+                }
+                override fun onError(error: Int) {
+                    if (!running) return
+                    when (error) {
+                        SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> listen()
+                        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED, SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> {
+                            setStatus("Android's recogniser needs offline English. In Settings, search for \"offline speech recognition\" and download English (UK).", false)
+                            handler.postDelayed({ listen() }, 10000)
+                        }
+                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> setStatus("Microphone permission is needed", false)
+                        else -> handler.postDelayed({ listen() }, if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 300L else 800L)
+                    }
+                }
+            })
+            listen()
+            return true
+        }
+
+        private fun listen() {
+            if (!running) return
+            val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-GB")
+            i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            i.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+            if (Build.VERSION.SDK_INT >= 33 && bias.isNotEmpty()) i.putStringArrayListExtra(RecognizerIntent.EXTRA_BIASING_STRINGS, bias)
+            try { sr?.startListening(i) } catch (_: Exception) { handler.postDelayed({ listen() }, 800) }
+        }
+
+        override fun stop() {
+            running = false
+            try { sr?.cancel() } catch (_: Exception) {}
+            try { sr?.destroy() } catch (_: Exception) {}
+            sr = null
+        }
+    }
+
     private fun startListening() {
         val fm = model ?: return
-        val vm = voskModel ?: return
         if (paused || !visible || speech != null || readingBlock != 0) return
         if (!hasMic()) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
             return
         }
+        grammarCenter = p
+        uttStart = -1
+        if (engine == "android") {
+            val a = AndroidLoop()
+            a.bias = fm.linesAhead(p)
+            if (a.start()) {
+                speech = a
+                lastPartial = ""
+                setStatus("Listening (Android's recogniser). It moves when you speak.", true)
+                return
+            }
+            engine = "vosk"
+            toast("Android's own recogniser isn't available, so using the built-in one")
+        }
+        val vm = voskModel ?: return
         try {
-            val rec = Recognizer(vm, 16000f, fm.grammarJson())
+            val rec = Recognizer(vm, 16000f, fm.windowGrammar(p))
             recognizer = rec
             val m = MicLoop(rec)
             if (!m.start()) { setStatus("Couldn't start the microphone", false); stopListening(); return }
