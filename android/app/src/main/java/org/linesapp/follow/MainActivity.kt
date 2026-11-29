@@ -94,6 +94,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     private var pauseFedPos = -1      // place we already fed after a pause (once per place)
     private var alwaysFedPos = -1     // place we already gave an always-feed at
     private var feedCounter = 0
+    private var blockStartedAt = 0L
     private val FEED_PAUSE_MS = 4000L
     private val REQ_BACKUP_NEW = 3
     private val REQ_RESTORE = 4
@@ -902,6 +903,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         t.stop()
         val id = ++blockCounter
         readingBlock = id
+        blockStartedAt = System.currentTimeMillis()
         afterReadPos = after
         val rate = prefs.getFloat("rate", 1f)
         val gap = prefs.getInt("gap", 500).toLong()
@@ -935,7 +937,8 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         readingBlock = 0
         afterReadPos = -1
         try { tts?.stop() } catch (_: Exception) {}
-        if (resume) startListening()
+        // Listen again once whatever caused the cancel has finished (it may start a new reading first).
+        handler.post { startListening() }
     }
 
     private fun voices(): List<Voice> = try {
@@ -1062,6 +1065,13 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     }
 
     // ---------------- feeding lines into your hearing aid ----------------
+    /** Shows the last few words heard, so you can tell the microphone is working. */
+    private fun showHeard(t: String) {
+        if (readingBlock != 0 || statusText.startsWith("Feed")) return
+        val ws = t.replace("[unk]", " ").trim().split(Regex("\\s+")).takeLast(4).joinToString(" ")
+        if (ws.isNotEmpty()) { statusView.text = "Listening. Heard: \"$ws\""; statusText = statusView.text.toString() }
+    }
+
     private fun realWords(t: String): Boolean = t.replace("[unk]", " ").isNotBlank()
 
     /** Only speak feeds privately: a hearing aid, Bluetooth earpiece or earphones. Never the phone's speaker. */
@@ -1214,6 +1224,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     private val ticker = object : Runnable {
         override fun run() {
             handler.postDelayed(this, 1000)
+            watchdog()
             if (script == null || paused || (speech == null && readingBlock == 0)) { showTimer(); return }
             val fm = model ?: return
             val r = currentRun()
@@ -1230,6 +1241,17 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
             if (now - runsSavedAt > 10000) { prefs.edit().putString("runs", runs.toString()).apply(); runsSavedAt = now; scheduleBackup() }
             showTimer()
         }
+    }
+
+    /** Puts things right if listening has stopped when it shouldn't have. */
+    private fun watchdog() {
+        val now = System.currentTimeMillis()
+        if (readingBlock != 0) {
+            val speaking = try { tts?.isSpeaking == true } catch (_: Exception) { false }
+            if ((!speaking && now - blockStartedAt > 4000) || now - blockStartedAt > 120000) blockDone("b$readingBlock-end")
+            return
+        }
+        if (!paused && visible && model != null && voskModel != null && speech == null && hasMic()) startListening()
     }
 
     private fun clock(secs: Int): String = if (secs >= 3600) "%d:%02d:%02d".format(secs / 3600, secs / 60 % 60, secs % 60) else "%d:%02d".format(secs / 60, secs % 60)
@@ -1852,7 +1874,8 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                 try {
                     while (running) {
                         val n = ar.read(buf, 0, buf.size)
-                        if (n <= 0) continue
+                        if (n < 0) throw IllegalStateException("the microphone stopped working (error $n)")
+                        if (n == 0) continue
                         val done = rec.acceptWaveForm(buf, n)
                         val res = if (done) rec.result else rec.partialResult
                         handler.post { if (running) { if (done) onResult(res) else onPartialResult(res) } }
@@ -1934,7 +1957,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         val t = try { JSONObject(hypothesis ?: return).optString("partial") } catch (e: Exception) { return }
         if (t == lastPartial) return
         lastPartial = t
-        if (realWords(t)) lastVoiceAt = System.currentTimeMillis()
+        if (realWords(t)) { lastVoiceAt = System.currentTimeMillis(); showHeard(t) }
         heard(t, final = false)
     }
 
@@ -1950,7 +1973,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     }
 
     override fun onError(exception: Exception?) {
-        setStatus("Microphone problem, retrying...", false)
+        setStatus("Microphone problem, retrying: ${exception?.message ?: "unknown"}", false)
         stopListening()
         handler.postDelayed({ startListening() }, 1500)
     }
