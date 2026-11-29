@@ -94,6 +94,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     private var pauseFedPos = -1      // place we already fed after a pause (once per place)
     private var alwaysFedPos = -1     // place we already gave an always-feed at
     private var feedCounter = 0
+    private var blockStartedAt = 0L
     private val FEED_PAUSE_MS = 4000L
     private val REQ_BACKUP_NEW = 3
     private val REQ_RESTORE = 4
@@ -734,12 +735,18 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                 if (mk != "breath") add("Add a breath mark after \"${w.w}\"") { setMark(si, ii, w.wi, "breath") }
                 if (mk != null) add("Remove the mark after \"${w.w}\"") { setMark(si, ii, w.wi, "") }
                 val fp = item.feeds[w.wi]
-                add(if (fp == null) "Add a feed at \"${w.w}\"" else "Change the feed at \"${w.w}\"") { askFeed(si, ii, w.wi) }
+                add((if (fp?.always == true) "Change: " else "") + "Always feed me at \"${w.w}\"") { askFeed(si, ii, w.wi, true) }
+                add((if (fp != null && !fp.always) "Change: " else "") + "Feed me at \"${w.w}\" if I pause") { askFeed(si, ii, w.wi, false) }
                 if (fp != null) add("Remove the feed at \"${w.w}\"") { setFeed(si, ii, w.wi, null) }
             }
             add(if (item.skip) "Don't skip this line" else "Skip this line") { edit("skipItem", si, ii, -1, !item.skip, null) }
             if (item.cue == null) add(if (item.readAloud) "Stop reading this line for me" else "Read this line aloud for me") { edit("readAloud", si, ii, -1, !item.readAloud, null) }
             add("Change the wording") { askWording(si, ii) }
+            if (item.cue == null && w == null) {
+                val f0 = item.feeds[0]
+                add(if (f0?.always == true) "Change the feed at the start of this line" else "Always feed me the start of this line") { askFeed(si, ii, 0, true) }
+                if (f0 != null) add("Remove the feed at the start of this line") { setFeed(si, ii, 0, null) }
+            }
             if (item.cue == null) add(if (item.feedZone) "Stop feeding me if I pause in this line" else "Feed me if I pause in this line") { setFeedZone(si, ii, !item.feedZone) }
             add(if (item.note.isNullOrBlank()) "Add a note" else "Change the note") { askNote(si, ii) }
             if (!item.note.isNullOrBlank()) add("Delete the note") { setNote(si, ii, "") }
@@ -896,6 +903,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         t.stop()
         val id = ++blockCounter
         readingBlock = id
+        blockStartedAt = System.currentTimeMillis()
         afterReadPos = after
         val rate = prefs.getFloat("rate", 1f)
         val gap = prefs.getInt("gap", 500).toLong()
@@ -929,7 +937,8 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         readingBlock = 0
         afterReadPos = -1
         try { tts?.stop() } catch (_: Exception) {}
-        if (resume) startListening()
+        // Listen again once whatever caused the cancel has finished (it may start a new reading first).
+        handler.post { startListening() }
     }
 
     private fun voices(): List<Voice> = try {
@@ -1056,6 +1065,13 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     }
 
     // ---------------- feeding lines into your hearing aid ----------------
+    /** Shows the last few words heard, so you can tell the microphone is working. */
+    private fun showHeard(t: String) {
+        if (readingBlock != 0 || statusText.startsWith("Feed")) return
+        val ws = t.replace("[unk]", " ").trim().split(Regex("\\s+")).takeLast(4).joinToString(" ")
+        if (ws.isNotEmpty()) { statusView.text = "Listening. Heard: \"$ws\""; statusText = statusView.text.toString() }
+    }
+
     private fun realWords(t: String): Boolean = t.replace("[unk]", " ").isNotBlank()
 
     /** Only speak feeds privately: a hearing aid, Bluetooth earpiece or earphones. Never the phone's speaker. */
@@ -1153,14 +1169,16 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         redrawKeepingPlace()
     }
 
-    private fun askFeed(si: Int, ii: Int, wi: Int) {
+    private fun askFeed(si: Int, ii: Int, wi: Int, always: Boolean) {
         val item = script?.scenes?.getOrNull(si)?.items?.getOrNull(ii) ?: return
         val old = item.feeds[wi]
         val box = LinearLayout(this)
         box.orientation = LinearLayout.VERTICAL
         box.setPadding(dp(20), dp(8), dp(20), 0)
         val hint = TextView(this)
-        hint.text = "What should it say into your ear? Leave this empty to hear the next 5 words."
+        hint.text = (if (always) "Every time you reach this word, it says this into your ear, pause or not."
+            else "If you pause here for 4 seconds, it says this into your ear.") +
+            "\n\nType your own words, or leave it empty to hear the next 5 words of the script."
         hint.setTextColor(MUTED); hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
         box.addView(hint)
         val et = EditText(this)
@@ -1168,19 +1186,11 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         et.hint = "Next 5 words"
         et.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
         box.addView(et, LinearLayout.LayoutParams(-1, -2))
-        val always = android.widget.CheckBox(this)
-        always.text = "Always give me this, even if I don't pause"
-        always.isChecked = old?.always ?: false
-        always.setTextColor(TEXT)
-        box.addView(always)
-        val note = TextView(this)
-        note.text = "Unticked, it only feeds if you pause here for 4 seconds."
-        note.setTextColor(MUTED); note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-        box.addView(note)
+        val word = item.words().getOrNull(wi) ?: ""
         AlertDialog.Builder(this)
-            .setTitle("Feed at \"${item.words().getOrNull(wi) ?: ""}\"")
+            .setTitle(if (always) "Always feed me at \"$word\"" else "Feed me at \"$word\" if I pause")
             .setView(box)
-            .setPositiveButton("Save") { _, _ -> setFeed(si, ii, wi, Feed(et.text.toString().trim().ifBlank { null }, always.isChecked)) }
+            .setPositiveButton("Save") { _, _ -> setFeed(si, ii, wi, Feed(et.text.toString().trim().ifBlank { null }, always)) }
             .setNegativeButton("Cancel", null)
             .show()
     }
@@ -1214,6 +1224,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     private val ticker = object : Runnable {
         override fun run() {
             handler.postDelayed(this, 1000)
+            watchdog()
             if (script == null || paused || (speech == null && readingBlock == 0)) { showTimer(); return }
             val fm = model ?: return
             val r = currentRun()
@@ -1230,6 +1241,17 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
             if (now - runsSavedAt > 10000) { prefs.edit().putString("runs", runs.toString()).apply(); runsSavedAt = now; scheduleBackup() }
             showTimer()
         }
+    }
+
+    /** Puts things right if listening has stopped when it shouldn't have. */
+    private fun watchdog() {
+        val now = System.currentTimeMillis()
+        if (readingBlock != 0) {
+            val speaking = try { tts?.isSpeaking == true } catch (_: Exception) { false }
+            if ((!speaking && now - blockStartedAt > 4000) || now - blockStartedAt > 120000) blockDone("b$readingBlock-end")
+            return
+        }
+        if (!paused && visible && model != null && voskModel != null && speech == null && hasMic()) startListening()
     }
 
     private fun clock(secs: Int): String = if (secs >= 3600) "%d:%02d:%02d".format(secs / 3600, secs / 60 % 60, secs % 60) else "%d:%02d".format(secs / 60, secs % 60)
@@ -1852,7 +1874,8 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                 try {
                     while (running) {
                         val n = ar.read(buf, 0, buf.size)
-                        if (n <= 0) continue
+                        if (n < 0) throw IllegalStateException("the microphone stopped working (error $n)")
+                        if (n == 0) continue
                         val done = rec.acceptWaveForm(buf, n)
                         val res = if (done) rec.result else rec.partialResult
                         handler.post { if (running) { if (done) onResult(res) else onPartialResult(res) } }
@@ -1934,7 +1957,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         val t = try { JSONObject(hypothesis ?: return).optString("partial") } catch (e: Exception) { return }
         if (t == lastPartial) return
         lastPartial = t
-        if (realWords(t)) lastVoiceAt = System.currentTimeMillis()
+        if (realWords(t)) { lastVoiceAt = System.currentTimeMillis(); showHeard(t) }
         heard(t, final = false)
     }
 
@@ -1950,7 +1973,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     }
 
     override fun onError(exception: Exception?) {
-        setStatus("Microphone problem, retrying...", false)
+        setStatus("Microphone problem, retrying: ${exception?.message ?: "unknown"}", false)
         stopListening()
         handler.postDelayed({ startListening() }, 1500)
     }

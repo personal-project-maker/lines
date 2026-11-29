@@ -297,12 +297,15 @@ function openEdit(t){
       if(mk!=='breath')btns.push([`Add a breath mark after "${w}"`,()=>send({type:'mark',si,ii,wi,kind:'breath'})]);
       if(mk)btns.push([`Remove the mark after "${w}"`,()=>send({type:'mark',si,ii,wi,kind:''})]);
       const fd=(it.feeds||{})[wi];
-      btns.push([fd?`Change the feed at "${w}"`:`Add a feed at "${w}"`,()=>feedEdit(si,ii,wi)]);
+      btns.push([(fd&&fd.always?'Change: ':'')+`Always feed them at "${w}"`,()=>feedEdit(si,ii,wi,true)]);
+      btns.push([(fd&&!fd.always?'Change: ':'')+`Feed them at "${w}" if they pause`,()=>feedEdit(si,ii,wi,false)]);
       if(fd)btns.push([`Remove the feed at "${w}"`,()=>send({type:'feedPoint',si,ii,wi,remove:true})]);
     }
     btns.push([it.skip?"Don't skip this line":'Skip this line',()=>send({type:'edit',op:'skipItem',si,ii,value:!it.skip})]);
     if(!it.cue)btns.push([it.readAloud?'Stop reading this line for them':'Read this line aloud for them',()=>send({type:'edit',op:'readAloud',si,ii,value:!it.readAloud})]);
     btns.push(['Change the wording',()=>wording(si,ii)]);
+    if(!it.cue&&wi<0){const f0=(it.feeds||{})[0];btns.push([f0&&f0.always?'Change the feed at the start of this line':'Always feed them the start of this line',()=>feedEdit(si,ii,0,true)]);
+      if(f0)btns.push(['Remove the feed at the start of this line',()=>send({type:'feedPoint',si,ii,wi:0,remove:true})]);}
     if(!it.cue)btns.push([it.feedZone?'Stop feeding them if they pause in this line':'Feed them if they pause in this line',()=>send({type:'feedZone',si,ii,value:!it.feedZone})]);
     btns.push([it.note?'Change the note':'Add a note',()=>noteEdit(si,ii)]);
     if(it.note)btns.push(['Delete the note',()=>send({type:'note',si,ii,t:''})]);
@@ -323,12 +326,12 @@ function wording(si,ii){
   const c=document.createElement('button');c.textContent='Cancel';c.onclick=closeSheet;
   s.append(save,c);s.classList.add('on');$('cover').classList.add('on');$('wtext').focus();
 }
-function feedEdit(si,ii,wi){
-  const it=SCRIPT.scenes[si].items[ii],fd=(it.feeds||{})[wi]||{};const s=$('sheet');
-  s.innerHTML=`<div class="what" id="what">Feed at "${esc(words(it.t)[wi]||'')}"</div><div class="what">What should it say into their ear? Leave empty for the next 5 words.</div><textarea id="ftext" aria-label="Feed words" style="min-height:60px"></textarea><label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="falways" style="width:22px;height:22px"> Always give this, even if they don't pause</label><div class="what">Unticked, it only feeds if they pause here for 4 seconds.</div>`;
-  $('ftext').value=fd.t||'';$('falways').checked=!!fd.always;
+function feedEdit(si,ii,wi,always){
+  const it=SCRIPT.scenes[si].items[ii],fd=(it.feeds||{})[wi]||{};const s=$('sheet');const w=esc(words(it.t)[wi]||'');
+  s.innerHTML=`<div class="what" id="what">${always?`Always feed them at "${w}"`:`Feed them at "${w}" if they pause`}</div><div class="what">${always?'Every time they reach this word, it says this into their ear, pause or not.':'If they pause here for 4 seconds, it says this into their ear.'} Type your own words, or leave it empty for the next 5 words.</div><textarea id="ftext" aria-label="Feed words" style="min-height:60px"></textarea>`;
+  $('ftext').value=fd.t||'';
   const save=document.createElement('button');save.className='primary';save.textContent='Save';
-  save.onclick=()=>{const t=$('ftext').value.trim(),always=$('falways').checked;closeSheet();send({type:'feedPoint',si,ii,wi,t,always})};
+  save.onclick=()=>{const t=$('ftext').value.trim();closeSheet();send({type:'feedPoint',si,ii,wi,t,always})};
   const c=document.createElement('button');c.textContent='Cancel';c.onclick=closeSheet;
   s.append(save,c);s.classList.add('on');$('cover').classList.add('on');$('ftext').focus();
 }
