@@ -3,6 +3,9 @@ package org.linesapp.follow
 import android.Manifest
 import android.annotation.SuppressLint
 import android.media.AudioDeviceInfo
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
+import android.view.SubMenu
 import android.net.ConnectivityManager
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -103,6 +106,9 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     private val lostBuf = ArrayList<String>()   // words heard since you last matched where it thought you were
     private var lastGlobalTry = 0L
     @Volatile private var starting = false
+    private val log = java.util.ArrayDeque<String>()   // recent events, for "Send a report"
+    private var updateBuild = 0                         // a newer build that's ready to download
+    private val APK_URL = "https://github.com/personal-project-maker/lines/releases/download/follow-latest/LinesFollow.apk"
     private var engine = "vosk"          // "vosk" (built-in) or "android" (the phone's own recogniser)
     private var modelAsked = false
     private val FEED_PAUSE_MS = 4000L
@@ -168,7 +174,10 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         showNotes = prefs.getBoolean("showNotes", true)
         locked = prefs.getBoolean("locked", false)
         engine = prefs.getString("engine", "vosk") ?: "vosk"
+        Words.sensitivity = prefs.getInt("sens", 1)
         loadLearned()
+        note("App started, version ${versionName()}, engine $engine, mic ${prefs.getString("mic", "phone")}")
+        checkForUpdate()
         runs = try { JSONArray(prefs.getString("runs", "[]")) } catch (e: Exception) { JSONArray() }
         local = LocalServer(this, this)
         val room = prefs.getString("room", null)
@@ -348,23 +357,31 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
 
     private fun showMenu(anchor: View) {
         val m = PopupMenu(this, anchor)
-        m.menu.add(0, 10, 0, "Jump to scene")
-        m.menu.add(0, 11, 1, "Text size")
-        m.menu.add(0, 12, 2, "Show notes").setCheckable(true).setChecked(showNotes)
-        m.menu.add(0, 8, 3, "Read other characters aloud").setCheckable(true).setChecked(readOn)
-        m.menu.add(0, 9, 4, "Reading aloud settings")
-        m.menu.add(0, 5, 5, "Lines I've looked at")
-        m.menu.add(0, 7, 6, "Start a new run")
-        m.menu.add(0, 6, 7, "My progress")
-        m.menu.add(0, 13, 8, "Lock for performance")
-        m.menu.add(0, 16, 9, "Speech recogniser")
-        m.menu.add(0, 17, 9, "Forget what it's learned about my voice")
-        m.menu.add(0, 3, 9, "Share my screen")
-        m.menu.add(0, 14, 10, backupMenuLabel())
-        m.menu.add(0, 15, 11, "Restore from a backup")
-        m.menu.add(0, 1, 12, "Load a script")
-        m.menu.add(0, 2, 13, "Make a script (opens the script maker)")
-        m.menu.add(0, 4, 14, "Undo all skips and changes")
+        if (updateBuild > 0) m.menu.add(0, 30, 0, "New version ready: tap to download")
+        val rehearse: SubMenu = m.menu.addSubMenu(0, 0, 1, "Rehearse")
+        rehearse.add(0, 10, 0, "Jump to scene")
+        rehearse.add(0, 7, 1, "Start a new run")
+        rehearse.add(0, 6, 2, "My progress")
+        rehearse.add(0, 5, 3, "Lines I've looked at")
+        rehearse.add(0, 8, 4, "Read other characters aloud").setCheckable(true).setChecked(readOn)
+        rehearse.add(0, 13, 5, "Lock for performance")
+        val scriptMenu: SubMenu = m.menu.addSubMenu(0, 0, 2, "Script")
+        scriptMenu.add(0, 12, 0, "Show notes").setCheckable(true).setChecked(showNotes)
+        scriptMenu.add(0, 1, 1, "Load a script")
+        scriptMenu.add(0, 2, 2, "Make a script (opens the script maker)")
+        scriptMenu.add(0, 14, 3, backupMenuLabel())
+        scriptMenu.add(0, 15, 4, "Restore from a backup")
+        scriptMenu.add(0, 4, 5, "Undo all skips and changes")
+        m.menu.add(0, 3, 3, "Share my screen")
+        val settings: SubMenu = m.menu.addSubMenu(0, 0, 4, "Settings")
+        settings.add(0, 11, 0, "Text size")
+        settings.add(0, 9, 1, "Reading aloud")
+        settings.add(0, 18, 2, "Microphone")
+        settings.add(0, 16, 3, "Speech recogniser")
+        settings.add(0, 19, 4, "Following sensitivity")
+        settings.add(0, 17, 5, "Forget what it's learned about my voice")
+        settings.add(0, 20, 6, "Send a report")
+        settings.add(0, 21, 7, "Version ${versionName()}: check for updates")
         m.setOnMenuItemClickListener {
             when (it.itemId) {
                 1 -> pickScript()
@@ -384,13 +401,128 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                 15 -> pickRestore()
                 16 -> chooseEngine()
                 17 -> forgetLearned()
+                18 -> chooseMic()
+                19 -> chooseSensitivity()
+                20 -> sendReport()
+                21 -> checkForUpdate(manual = true)
+                30 -> downloadUpdate()
             }
             true
         }
         m.show()
     }
 
+    // ---------------- microphone ----------------
+    private fun chooseMic() {
+        val names = arrayOf("Phone's own microphone (recommended)", "Plugged-in or USB microphone", "Let Android choose")
+        val keys = arrayOf("phone", "wired", "auto")
+        val cur = keys.indexOf(prefs.getString("mic", "phone")).coerceAtLeast(0)
+        val nr = prefs.getBoolean("nr", true)
+        AlertDialog.Builder(this)
+            .setTitle("Microphone")
+            .setSingleChoiceItems(names, cur) { d, which ->
+                prefs.edit().putString("mic", keys[which]).apply(); d.dismiss()
+                note("Microphone set to ${keys[which]}"); stopListening(); startListening()
+            }
+            .setNeutralButton(if (nr) "Turn noise reduction off" else "Turn noise reduction on") { _, _ ->
+                prefs.edit().putBoolean("nr", !nr).apply(); stopListening(); startListening()
+                toast(if (nr) "Noise reduction off" else "Noise reduction on")
+            }
+            .setNegativeButton("Close", null)
+            .show()
+        if (engine == "android") toast("This only affects the built-in recogniser. Android's own picks its microphone itself.")
+    }
+
+    /** The input to record from, by the Microphone setting. Null means let Android choose. */
+    private fun chosenInput(): AudioDeviceInfo? {
+        val pref = prefs.getString("mic", "phone")
+        if (pref == "auto") return null
+        val am = getSystemService(AUDIO_SERVICE) as AudioManager
+        val ins = am.getDevices(AudioManager.GET_DEVICES_INPUTS)
+        return if (pref == "wired") ins.firstOrNull { it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || it.type == AudioDeviceInfo.TYPE_USB_HEADSET || it.type == AudioDeviceInfo.TYPE_USB_DEVICE }
+            ?: ins.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+        else ins.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+    }
+
+    // ---------------- following sensitivity ----------------
+    private fun chooseSensitivity() {
+        val names = arrayOf("Careful: moves only when sure, may lag a little", "Balanced", "Quick: keeps right up, may sometimes move too soon")
+        AlertDialog.Builder(this)
+            .setTitle("Following sensitivity")
+            .setSingleChoiceItems(names, Words.sensitivity) { d, which ->
+                Words.sensitivity = which; prefs.edit().putInt("sens", which).apply(); d.dismiss()
+                note("Sensitivity set to $which")
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    // ---------------- report ----------------
+    private fun note(msg: String) {
+        val t = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.UK).format(java.util.Date())
+        log.addLast("$t $msg")
+        while (log.size > 400) log.removeFirst()
+    }
+
+    private fun sendReport() {
+        val sb = StringBuilder()
+        sb.append("Lines Follow report\n")
+        sb.append("Version ${versionName()}, Android ${Build.VERSION.RELEASE}, ${Build.MANUFACTURER} ${Build.MODEL}\n")
+        sb.append("Recogniser: $engine, microphone: ${prefs.getString("mic", "phone")}, noise reduction: ${prefs.getBoolean("nr", true)}, sensitivity: ${Words.sensitivity}\n")
+        sb.append("Reading aloud: $readOn, show: $showLevel, locked: $locked, words learned: ${Words.learned.values.sumOf { it.size }}\n")
+        sb.append("Place: word $p of ${model?.E?.size ?: 0}, status: $statusText\n")
+        try {
+            val am = getSystemService(AUDIO_SERVICE) as AudioManager
+            sb.append("Inputs: " + am.getDevices(AudioManager.GET_DEVICES_INPUTS).joinToString { "${it.type}:${it.productName}" } + "\n")
+            sb.append("Outputs: " + am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).joinToString { "${it.type}:${it.productName}" } + "\n")
+        } catch (_: Exception) {}
+        sb.append("\nRecent events:\n")
+        for (l in log) sb.append(l).append('\n')
+        val i = Intent(Intent.ACTION_SEND)
+        i.type = "text/plain"
+        i.putExtra(Intent.EXTRA_SUBJECT, "Lines Follow report")
+        i.putExtra(Intent.EXTRA_TEXT, sb.toString())
+        try { startActivity(Intent.createChooser(i, "Send the report")) } catch (e: Exception) { toast("Couldn't open sharing") }
+    }
+
+    // ---------------- updates ----------------
+    private fun versionCode(): Long = try {
+        val pi = packageManager.getPackageInfo(packageName, 0)
+        if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
+    } catch (_: Exception) { 0L }
+
+    private fun versionName(): String = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "?" } catch (_: Exception) { "?" }
+
+    /** Asks GitHub which build is newest; the release notes say "Build N". */
+    private fun checkForUpdate(manual: Boolean = false) {
+        thread {
+            val n = try {
+                val c = java.net.URL("https://api.github.com/repos/personal-project-maker/lines/releases/tags/follow-latest").openConnection() as java.net.HttpURLConnection
+                c.connectTimeout = 10000; c.readTimeout = 10000
+                c.setRequestProperty("Accept", "application/vnd.github+json")
+                val body = c.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
+                Regex("Build (\\d+)").find(JSONObject(body).optString("body"))?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            } catch (_: Exception) { -1 }
+            runOnUiThread {
+                when {
+                    n > versionCode() -> {
+                        updateBuild = n
+                        toast("A new version of Lines Follow is ready. Open the Menu to download it.")
+                    }
+                    manual && n < 0 -> toast("Couldn't check for updates. Are you online?")
+                    manual -> toast("You're on the newest version (${versionName()})")
+                }
+            }
+        }
+    }
+
+    private fun downloadUpdate() {
+        try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(APK_URL))) } catch (e: Exception) { toast("Couldn't open the browser") }
+        toast("When it's downloaded, open it and tap Update. Your script and progress are kept.")
+    }
+
     private fun setStatus(msg: String, live: Boolean) {
+        if (msg != statusText && !msg.startsWith("Downloading")) note("Status: $msg")
         statusText = msg; statusLive = live
         statusView.text = msg
         (dot.background as GradientDrawable).setColor(if (live) OK else MUTED)
@@ -724,6 +856,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         if (np != null) setPos(np, read = true)
         if (fm.lastMatched) lostBuf.clear()
         else if (findAgain(fm, h, final)) return
+        if (final) note("Heard \"${raw.replace("[unk]", "").trim().take(80)}\" -> word $p")
         if (final) {
             // what you said in this phrase, against the script it covered: learn repeated mishearings
             if (p > uttStart && uttStart >= 0) learn(fm.mishearings(h, uttStart, p))
@@ -1140,8 +1273,19 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     private val pauseWatch = object : Runnable {
         override fun run() {
             handler.postDelayed(this, 250)
-            if (paused || speech == null || readingBlock != 0 || script == null || p == pauseFedPos) return
             val now = System.currentTimeMillis()
+            // Near the end of your line and quiet for a second: count the line as finished,
+            // so the next character's line is read even if the last word wasn't recognised.
+            if (readOn && !paused && speech != null && readingBlock == 0) {
+                val fm = model
+                val u = if (fm != null) fm.unitAt(minOf(p, fm.E.size - 1)) else null
+                if (fm != null && u != null && p > u.start && u.end - p in 1..3 && now - max(lastMoveAt, lastVoiceAt) >= 1000) {
+                    note("Line end assumed after a pause (${u.end - p} words unheard)")
+                    setPos(u.end, read = true)
+                    return
+                }
+            }
+            if (paused || speech == null || readingBlock != 0 || script == null || p == pauseFedPos) return
             if (now - max(lastMoveAt, lastVoiceAt) < FEED_PAUSE_MS) return
             val w = nowWord() ?: return
             val item = itemOf(w) ?: return
@@ -1997,6 +2141,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         uttStart = -1
         cancelReading(false)
         grammarCenter = -100000
+        note("Lost, found again by searching the whole script: word $p -> $np")
         lastArrival = np            // you're already speaking: don't read the cues you skipped
         setPos(np, smooth = false, force = true)
         return true
@@ -2055,7 +2200,15 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
             val ar = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, rate, AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT, max(min, rate * 2 * 4))
             if (ar.state != AudioRecord.STATE_INITIALIZED) { ar.release(); return false }
+            chosenInput()?.let { dev -> try { ar.setPreferredDevice(dev) } catch (_: Exception) {} }
+            var ns: NoiseSuppressor? = null; var agc: AutomaticGainControl? = null
+            if (prefs.getBoolean("nr", true)) {
+                try { if (NoiseSuppressor.isAvailable()) ns = NoiseSuppressor.create(ar.audioSessionId)?.also { it.enabled = true } } catch (_: Exception) {}
+                try { if (AutomaticGainControl.isAvailable()) agc = AutomaticGainControl.create(ar.audioSessionId)?.also { it.enabled = true } } catch (_: Exception) {}
+            }
             ar.startRecording()
+            val used = try { ar.routedDevice?.let { "${it.type}:${it.productName}" } } catch (_: Exception) { null }
+            note("Microphone started: ${used ?: "unknown"}, noise reduction ${ns != null}")
             thread = Thread {
                 val buf = ShortArray(rate / 10)
                 try {
@@ -2073,6 +2226,8 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                     handler.post { if (running) onError(e) }
                 } finally {
                     try { ar.stop() } catch (_: Exception) {}
+                    try { ns?.release() } catch (_: Exception) {}
+                    try { agc?.release() } catch (_: Exception) {}
                     ar.release()
                     try { rec.close() } catch (_: Throwable) {}
                     takePending()?.let { try { it.close() } catch (_: Throwable) {} }
@@ -2245,6 +2400,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     }
 
     override fun onError(exception: Exception?) {
+        note("Microphone error: ${exception?.message}")
         setStatus("Microphone problem, retrying: ${exception?.message ?: "unknown"}", false)
         stopListening()
         handler.postDelayed({ startListening() }, 1500)

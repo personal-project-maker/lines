@@ -163,6 +163,8 @@ object Words {
 
     /** Script word -> words the recogniser has repeatedly heard instead, for this person's voice. */
     val learned = HashMap<String, MutableSet<String>>()
+    /** How readily the cursor moves: 0 careful, 1 balanced, 2 quick. */
+    @Volatile var sensitivity = 1
 
     /** a = expected script word, b = heard word. */
     fun eq(a: String, b: String): Boolean {
@@ -417,8 +419,11 @@ class FollowModel(val script: Script) {
                 val d = np - p
                 val ok = when {
                     d == 0 -> v >= 3
-                    d in 1..2 && nm[i][j] >= 1 && mt[i][j] >= 3 && v >= 4.5 -> true // clearly on track: one more word is enough
-                    d in 1..12 -> v >= 3.5 && nm[i][j] >= 2 && nc[i][j] >= 1   // normal forward movement
+                    // clearly on track: one more word is enough (not in careful mode; easier in quick mode)
+                    Words.sensitivity == 1 && d in 1..2 && nm[i][j] >= 1 && mt[i][j] >= 3 && v >= 4.5 -> true
+                    Words.sensitivity == 2 && d in 1..3 && nm[i][j] >= 1 && mt[i][j] >= 2 && v >= 3.5 -> true
+                    d in 1..12 -> if (Words.sensitivity == 0) v >= 4.5 && nm[i][j] >= 2 && nc[i][j] >= 1   // careful
+                        else v >= 3.5 && nm[i][j] >= 2 && nc[i][j] >= 1                                     // normal forward movement
                     d > 12 -> v >= 7 && nm[i][j] >= 4 && nc[i][j] >= 2          // skipped ahead
                     else -> d <= -3 && v >= 9 && mt[i][j] >= 5 && ct[i][j] >= 3 // restarted an earlier line
                 }

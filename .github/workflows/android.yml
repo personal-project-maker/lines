@@ -5,11 +5,15 @@ on:
     paths:
       - "android/**"
       - "remote.html"
+      - "maker.html"
+      - "index.html"
+      - "vendor/**"
       - ".github/workflows/android.yml"
   workflow_dispatch:
 
 permissions:
   contents: write
+  pages: write
 
 jobs:
   build:
@@ -62,3 +66,20 @@ jobs:
           body: "Download LinesFollow.apk below on your Android phone and open it to install. Build ${{ github.run_number }}."
           files: LinesFollow.apk
           make_latest: true
+
+      - name: Publish the website pages to main (so there's nothing to merge)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --depth=1 origin main
+          git worktree add /tmp/site FETCH_HEAD
+          cp index.html maker.html remote.html manifest.json icon.svg /tmp/site/
+          mkdir -p /tmp/site/vendor && cp vendor/* /tmp/site/vendor/
+          cd /tmp/site
+          git add -A
+          if git diff --cached --quiet; then echo "Website already up to date"; exit 0; fi
+          git commit -m "Update website pages (build ${{ github.run_number }})"
+          git push origin HEAD:main
+          gh api -X POST "repos/$GITHUB_REPOSITORY/pages/builds" || echo "Pages will rebuild on its own"
