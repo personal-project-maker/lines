@@ -302,10 +302,10 @@ class FollowModel(val script: Script) {
      * What the recogniser should listen for: the script's own 2- and 4-word phrases around the cursor
      * (so it prefers your actual lines, in order), plus every single word in the script (so jumps still work).
      */
-    fun windowGrammar(p: Int, back: Int = 40, ahead: Int = 400): String {
+    fun windowGrammar(p: Int, back: Int = 40, ahead: Int = 400, ns: IntArray = intArrayOf(4, 2)): String {
         val set = LinkedHashSet<String>()
         val win = vocabSeq.filter { it.first >= p - back && it.first <= p + ahead }.map { it.second }
-        for (n in intArrayOf(4, 2)) for (i in 0..win.size - n) set.add(win.subList(i, i + n).joinToString(" "))
+        for (n in ns) for (i in 0..win.size - n) set.add(win.subList(i, i + n).joinToString(" "))
         for (v in vocabSeq) set.add(v.second)
         val arr = JSONArray()
         for (w in set) arr.put(w)
@@ -370,6 +370,7 @@ class FollowModel(val script: Script) {
      * Returns the new cursor position, or null to stay put.
      */
     fun locate(T: List<String>, p: Int): Int? {
+        lastMatched = false
         val n = T.size
         if (n == 0) return null
         val lo = max(0, p - 40)
@@ -426,6 +427,52 @@ class FollowModel(val script: Script) {
                 if (rank > bestRank) { bestRank = rank; bestNp = np }
             }
         }
+        lastMatched = bestNp >= 0
         return if (bestNp >= 0 && bestNp != p) bestNp else null
+    }
+
+    /** Whether the last local search matched anything, even "you're still here". */
+    var lastMatched = false
+        private set
+
+    /**
+     * Searches the whole script for what you've just said, for when you've skipped a chunk.
+     * Needs at least 5 words matching in order, 3 of them content words. Among near-equal places
+     * (repeated lines) it picks the nearest one ahead of p, then the nearest behind.
+     */
+    fun locateAnywhere(T: List<String>, p: Int): Int? {
+        val n = T.size
+        val m = E.size
+        if (n < 5 || m == 0) return null
+        var pv = DoubleArray(m + 1); var pm = IntArray(m + 1); var pc = IntArray(m + 1)
+        val candNp = ArrayList<Int>(); val candV = ArrayList<Double>()
+        for (i in 1..n) {
+            val cv = DoubleArray(m + 1); val cm = IntArray(m + 1); val cc = IntArray(m + 1)
+            for (j in 1..m) {
+                val e = E[j - 1]
+                val hit = Words.eq(e, T[i - 1])
+                val content = e !in Words.STOP
+                var v = 0.0; var mm = 0; var c = 0; var end = false
+                val dg = pv[j - 1] + (if (hit) (if (content) 2.0 else 1.0) else -1.5)
+                if (dg > v) { v = dg; mm = pm[j - 1] + (if (hit) 1 else 0); c = pc[j - 1] + (if (hit && content) 1 else 0); end = hit }
+                val up = pv[j] - 1.0
+                if (up > v) { v = up; mm = pm[j]; c = pc[j]; end = false }
+                val lf = cv[j - 1] - 0.8
+                if (lf > v) { v = lf; mm = cm[j - 1]; c = cc[j - 1]; end = false }
+                cv[j] = v; cm[j] = mm; cc[j] = c
+                if (i >= n - 1 && end && v >= 8 && mm >= 5 && c >= 3) { candNp.add(j); candV.add(v - (if (i < n) 0.5 else 0.0)) }
+            }
+            pv = cv; pm = cm; pc = cc
+        }
+        if (candNp.isEmpty()) return null
+        val top = candV.maxOrNull() ?: return null
+        var best = -1; var bestKey = Long.MAX_VALUE
+        for (k in candNp.indices) {
+            if (candV[k] < top - 1.5) continue
+            val d = candNp[k] - p
+            val key = (if (d >= 0) 0L else 1_000_000L) + kotlin.math.abs(d).toLong()
+            if (key < bestKey) { bestKey = key; best = candNp[k] }
+        }
+        return if (best >= 0) best else null
     }
 }

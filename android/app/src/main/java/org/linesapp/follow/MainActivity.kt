@@ -100,6 +100,9 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     private var blockStartedAt = 0L
     private var grammarCenter = -1000
     private var uttStart = -1
+    private val lostBuf = ArrayList<String>()   // words heard since you last matched where it thought you were
+    private var lastGlobalTry = 0L
+    private var wideGrammar = false
     private var engine = "vosk"          // "vosk" (built-in) or "android" (the phone's own recogniser)
     private var modelAsked = false
     private val FEED_PAUSE_MS = 4000L
@@ -719,6 +722,10 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         }
         val np = fm.locate(T, p)
         if (np != null) setPos(np, read = true)
+        if (fm.lastMatched) {
+            lostBuf.clear()
+            if (wideGrammar) { wideGrammar = false; grammarCenter = -100000; maybeUpdateGrammar() }
+        } else if (findAgain(fm, h, final)) return
         if (final) {
             // what you said in this phrase, against the script it covered: learn repeated mishearings
             if (p > uttStart && uttStart >= 0) learn(fm.mishearings(h, uttStart, p))
@@ -806,6 +813,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         val fm = model ?: return
         val sc = script ?: return
         tail.clear()
+        lostBuf.clear()
         cancelReading(false)
         val w = wordAtChar(off)
         val a = if (w != null) intArrayOf(0, w.si, w.ii) else anchorAtChar(off) ?: return
@@ -1972,6 +1980,34 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    /**
+     * What you're saying doesn't match where it thinks you are: look through the whole script.
+     * Returns true if it found you somewhere else and moved there.
+     */
+    private fun findAgain(fm: FollowModel, h: List<String>, final: Boolean): Boolean {
+        if (final) { lostBuf.addAll(h); while (lostBuf.size > 16) lostBuf.removeAt(0) }
+        // listen for phrases from the whole script until it finds you again
+        if (lostBuf.size >= 4 && !wideGrammar) {
+            wideGrammar = true
+            (speech as? MicLoop)?.pendingGrammar = fm.windowGrammar(0, 0, fm.E.size, intArrayOf(3))
+        }
+        val probe = (if (final) lostBuf else lostBuf + h).takeLast(12)
+        val now = System.currentTimeMillis()
+        if (probe.size < 6 || (!final && now - lastGlobalTry < 500)) return false
+        lastGlobalTry = now
+        val np = fm.locateAnywhere(probe, p) ?: return false
+        if (kotlin.math.abs(np - p) <= 12) return false
+        lostBuf.clear()
+        tail.clear()
+        uttStart = -1
+        cancelReading(false)
+        wideGrammar = false
+        grammarCenter = -100000
+        lastArrival = np            // you're already speaking: don't read the cues you skipped
+        setPos(np, smooth = false, force = true)
+        return true
     }
 
     /** Keeps the recogniser listening for the stretch of script around you. */
