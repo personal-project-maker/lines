@@ -102,7 +102,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     private var uttStart = -1
     private val lostBuf = ArrayList<String>()   // words heard since you last matched where it thought you were
     private var lastGlobalTry = 0L
-    private var wideGrammar = false
+    @Volatile private var starting = false
     private var engine = "vosk"          // "vosk" (built-in) or "android" (the phone's own recogniser)
     private var modelAsked = false
     private val FEED_PAUSE_MS = 4000L
@@ -722,10 +722,8 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         }
         val np = fm.locate(T, p)
         if (np != null) setPos(np, read = true)
-        if (fm.lastMatched) {
-            lostBuf.clear()
-            if (wideGrammar) { wideGrammar = false; grammarCenter = -100000; maybeUpdateGrammar() }
-        } else if (findAgain(fm, h, final)) return
+        if (fm.lastMatched) lostBuf.clear()
+        else if (findAgain(fm, h, final)) return
         if (final) {
             // what you said in this phrase, against the script it covered: learn repeated mishearings
             if (p > uttStart && uttStart >= 0) learn(fm.mishearings(h, uttStart, p))
@@ -1988,11 +1986,6 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
      */
     private fun findAgain(fm: FollowModel, h: List<String>, final: Boolean): Boolean {
         if (final) { lostBuf.addAll(h); while (lostBuf.size > 16) lostBuf.removeAt(0) }
-        // listen for phrases from the whole script until it finds you again
-        if (lostBuf.size >= 4 && !wideGrammar) {
-            wideGrammar = true
-            (speech as? MicLoop)?.pendingGrammar = fm.windowGrammar(0, 0, fm.E.size, intArrayOf(3))
-        }
         val probe = (if (final) lostBuf else lostBuf + h).takeLast(12)
         val now = System.currentTimeMillis()
         if (probe.size < 6 || (!final && now - lastGlobalTry < 500)) return false
@@ -2003,7 +1996,6 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         tail.clear()
         uttStart = -1
         cancelReading(false)
-        wideGrammar = false
         grammarCenter = -100000
         lastArrival = np            // you're already speaking: don't read the cues you skipped
         setPos(np, smooth = false, force = true)
@@ -2015,8 +2007,14 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         val fm = model ?: return
         if (kotlin.math.abs(p - grammarCenter) < 120) return
         grammarCenter = p
-        (speech as? MicLoop)?.pendingGrammar = fm.windowGrammar(p)
         (speech as? AndroidLoop)?.bias = fm.linesAhead(p)
+        val m = speech as? MicLoop ?: return
+        val vm = voskModel ?: return
+        val g = fm.windowGrammar(p)
+        thread {
+            val r = try { Recognizer(vm, 16000f, g) } catch (_: Throwable) { null } ?: return@thread
+            m.offer(r)
+        }
     }
 
     private fun hasMic(): Boolean =
@@ -2028,18 +2026,34 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
      */
     interface Mic { fun stop() }
 
-    inner class MicLoop(private val rec: Recognizer) : Mic {
+    /**
+     * Reads the microphone in tenth-of-a-second chunks and feeds the recogniser.
+     * A new phrase list arrives as a ready-built recogniser and is swapped in at a pause,
+     * so building it never interrupts listening.
+     */
+    inner class MicLoop(first: Recognizer) : Mic {
         @Volatile private var running = true
-        /** A new phrase list to switch to at the next pause in speech. */
-        @Volatile var pendingGrammar: String? = null
+        @Volatile private var rec: Recognizer = first
+        @Volatile private var pending: Recognizer? = null
         private var thread: Thread? = null
+        val alive: Boolean get() = running
+
+        /** Hands over a recogniser built for a new stretch of script; replaces any not yet used. */
+        @Synchronized fun offer(r: Recognizer) {
+            if (!running) { try { r.close() } catch (_: Throwable) {}; return }
+            pending?.let { old -> try { old.close() } catch (_: Throwable) {} }
+            pending = r
+        }
+
+        @Synchronized private fun takePending(): Recognizer? { val r = pending; pending = null; return r }
 
         @SuppressLint("MissingPermission")
         fun start(): Boolean {
             val rate = 16000
             val min = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            // about 4 seconds in reserve, so a hiccup doesn't lose words
             val ar = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, rate, AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT, max(min, rate * 2))
+                AudioFormat.ENCODING_PCM_16BIT, max(min, rate * 2 * 4))
             if (ar.state != AudioRecord.STATE_INITIALIZED) { ar.release(); return false }
             ar.startRecording()
             thread = Thread {
@@ -2049,9 +2063,10 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                         val n = ar.read(buf, 0, buf.size)
                         if (n < 0) throw IllegalStateException("the microphone stopped working (error $n)")
                         if (n == 0) continue
-                        val done = rec.acceptWaveForm(buf, n)
-                        val res = if (done) rec.result else rec.partialResult
-                        if (done) pendingGrammar?.let { g -> pendingGrammar = null; try { rec.setGrammar(g) } catch (_: Throwable) {} }
+                        val r = rec
+                        val done = r.acceptWaveForm(buf, n)
+                        val res = if (done) r.result else r.partialResult
+                        if (done) takePending()?.let { next -> rec = next; try { r.close() } catch (_: Throwable) {} }
                         handler.post { if (running) { if (done) onResult(res) else onPartialResult(res) } }
                     }
                 } catch (e: Exception) {
@@ -2059,6 +2074,8 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                 } finally {
                     try { ar.stop() } catch (_: Exception) {}
                     ar.release()
+                    try { rec.close() } catch (_: Throwable) {}
+                    takePending()?.let { try { it.close() } catch (_: Throwable) {} }
                 }
             }
             thread?.start()
@@ -2067,7 +2084,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
 
         override fun stop() {
             running = false
-            try { thread?.join(600) } catch (_: Exception) {}
+            try { thread?.join(800) } catch (_: Exception) {}
         }
     }
 
@@ -2156,24 +2173,28 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
             toast("Android's own recogniser isn't available, so using the built-in one")
         }
         val vm = voskModel ?: return
-        try {
-            val rec = Recognizer(vm, 16000f, fm.windowGrammar(p))
-            recognizer = rec
-            val m = MicLoop(rec)
-            if (!m.start()) { setStatus("Couldn't start the microphone", false); stopListening(); return }
-            speech = m
-            lastPartial = ""
-            setStatus("Listening. It moves when you speak.", true)
-        } catch (e: Exception) {
-            setStatus("Couldn't start the microphone: ${e.message}", false)
-            stopListening()
+        if (starting) return
+        starting = true
+        val grammar = fm.windowGrammar(p)
+        setStatus("Starting to listen...", false)
+        thread {
+            val rec = try { Recognizer(vm, 16000f, grammar) } catch (e: Exception) { null }
+            runOnUiThread {
+                starting = false
+                if (rec == null) { setStatus("Couldn't start the recogniser", false); return@runOnUiThread }
+                if (paused || !visible || speech != null || readingBlock != 0 || model == null) { rec.close(); return@runOnUiThread }
+                val m = MicLoop(rec)
+                if (!m.start()) { rec.close(); setStatus("Couldn't start the microphone", false); return@runOnUiThread }
+                speech = m
+                lastPartial = ""
+                setStatus("Listening. It moves when you speak.", true)
+            }
         }
     }
 
     private fun stopListening() {
-        try { speech?.stop() } catch (_: Exception) {}
+        try { speech?.stop() } catch (_: Exception) {}   // the loop closes its own recognisers
         speech = null
-        try { recognizer?.close() } catch (_: Exception) {}
         recognizer = null
     }
 
