@@ -281,6 +281,35 @@ class FollowModel(val script: Script) {
         }
     }
 
+    /** Other characters' words, in order, each with the start of your next line after it (cue matching). */
+    val cueE = ArrayList<String>()
+    val cueNext = ArrayList<Int>()
+    /** Other characters' words in the recogniser's spelling, with the start of your next line after them. */
+    val cueVocab = ArrayList<Pair<Int, String>>()
+
+    init {
+        val byKey = HashMap<Long, LineUnit>()
+        for (u in units) byKey[u.sceneIdx * 100000L + u.itemIdx] = u
+        val pendE = ArrayList<Int>(); val pendV = ArrayList<Int>()
+        script.scenes.forEachIndexed { si, sc ->
+            sc.items.forEachIndexed { ii, it ->
+                if (it.cue != null) {
+                    if (sc.skip || it.skip) return@forEachIndexed
+                    for (t in Words.toks(it.t)) { cueE.add(t); cueNext.add(-1); pendE.add(cueE.size - 1) }
+                    for (v in Words.vocab(it.t)) { cueVocab.add(-1 to v); pendV.add(cueVocab.size - 1) }
+                } else {
+                    val u = byKey[si * 100000L + ii] ?: return@forEachIndexed
+                    if (u.end <= u.start) return@forEachIndexed
+                    for (k in pendE) cueNext[k] = u.start
+                    for (k in pendV) cueVocab[k] = u.start to cueVocab[k].second
+                    pendE.clear(); pendV.clear()
+                }
+            }
+        }
+        for (k in pendE) cueNext[k] = E.size
+        for (k in pendV) cueVocab[k] = E.size to cueVocab[k].second
+    }
+
     /** First followed word at or after this word (scene, item, word), as a cursor position. */
     fun posFor(si: Int, ii: Int, wi: Int): Int {
         for (u in units) {
@@ -304,10 +333,15 @@ class FollowModel(val script: Script) {
      * What the recogniser should listen for: the script's own 2- and 4-word phrases around the cursor
      * (so it prefers your actual lines, in order), plus every single word in the script (so jumps still work).
      */
-    fun windowGrammar(p: Int, back: Int = 40, ahead: Int = 400, ns: IntArray = intArrayOf(4, 2)): String {
+    fun windowGrammar(p: Int, back: Int = 40, ahead: Int = 400, ns: IntArray = intArrayOf(4, 2), cues: Boolean = false): String {
         val set = LinkedHashSet<String>()
         val win = vocabSeq.filter { it.first >= p - back && it.first <= p + ahead }.map { it.second }
         for (n in ns) for (i in 0..win.size - n) set.add(win.subList(i, i + n).joinToString(" "))
+        if (cues) {
+            val cw = cueVocab.filter { it.first >= p - back && it.first <= p + ahead }.map { it.second }
+            for (n in ns) for (i in 0..cw.size - n) set.add(cw.subList(i, i + n).joinToString(" "))
+            for (v in cueVocab) set.add(v.second)
+        }
         for (v in vocabSeq) set.add(v.second)
         val arr = JSONArray()
         for (w in set) arr.put(w)
@@ -440,21 +474,39 @@ class FollowModel(val script: Script) {
     var lastMatched = false
         private set
 
+    /** Searches the whole script for what you've just said, for when you've skipped a chunk. */
+    fun locateAnywhere(T: List<String>, p: Int): Int? = searchSeq(E, null, T, p, 0, E.size, 5, 3, 8.0)
+
+    /** A bit further ahead (the next few hundred words), accepting a shorter match. */
+    fun locateAhead(T: List<String>, p: Int, span: Int = 300): Int? =
+        searchSeq(E, null, T, p, max(0, p - 10), min(E.size, p + span), 4, 2, 6.0)
+
+    /** Other characters' lines near your place: returns the start of your next line after the cue heard. */
+    fun locateCue(T: List<String>, p: Int, back: Int = 40, ahead: Int = 400): Int? {
+        if (cueE.isEmpty()) return null
+        var lo = 0
+        while (lo < cueNext.size && cueNext[lo] < p - back) lo++
+        var hi = lo
+        while (hi < cueNext.size && cueNext[hi] <= p + ahead) hi++
+        if (hi <= lo) return null
+        return searchSeq(cueE, cueNext, T, p, lo, hi, 4, 2, 6.0)
+    }
+
     /**
-     * Searches the whole script for what you've just said, for when you've skipped a chunk.
-     * Needs at least 5 words matching in order, 3 of them content words. Among near-equal places
-     * (repeated lines) it picks the nearest one ahead of p, then the nearest behind.
+     * Local alignment of the heard words T against seq[lo until hi]. A place counts if at least minM words
+     * match in order, minC of them content words. Among near-equal places (repeated lines) it takes the
+     * nearest one ahead of p, then the nearest behind. With mapTo, returns where the matched word maps to.
      */
-    fun locateAnywhere(T: List<String>, p: Int): Int? {
+    private fun searchSeq(seq: List<String>, mapTo: List<Int>?, T: List<String>, p: Int, lo: Int, hi: Int, minM: Int, minC: Int, minV: Double): Int? {
         val n = T.size
-        val m = E.size
-        if (n < 5 || m == 0) return null
+        val m = hi - lo
+        if (n < minM || m <= 0) return null
         var pv = DoubleArray(m + 1); var pm = IntArray(m + 1); var pc = IntArray(m + 1)
         val candNp = ArrayList<Int>(); val candV = ArrayList<Double>()
         for (i in 1..n) {
             val cv = DoubleArray(m + 1); val cm = IntArray(m + 1); val cc = IntArray(m + 1)
             for (j in 1..m) {
-                val e = E[j - 1]
+                val e = seq[lo + j - 1]
                 val hit = Words.eq(e, T[i - 1])
                 val content = e !in Words.STOP
                 var v = 0.0; var mm = 0; var c = 0; var end = false
@@ -465,7 +517,10 @@ class FollowModel(val script: Script) {
                 val lf = cv[j - 1] - 0.8
                 if (lf > v) { v = lf; mm = cm[j - 1]; c = cc[j - 1]; end = false }
                 cv[j] = v; cm[j] = mm; cc[j] = c
-                if (i >= n - 1 && end && v >= 8 && mm >= 5 && c >= 3) { candNp.add(j); candV.add(v - (if (i < n) 0.5 else 0.0)) }
+                if (i >= n - 1 && end && v >= minV && mm >= minM && c >= minC) {
+                    candNp.add(if (mapTo != null) mapTo[lo + j - 1] else lo + j)
+                    candV.add(v - (if (i < n) 0.5 else 0.0))
+                }
             }
             pv = cv; pm = cm; pc = cc
         }

@@ -106,6 +106,17 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     private val lostBuf = ArrayList<String>()   // words heard since you last matched where it thought you were
     private var lastGlobalTry = 0L
     @Volatile private var starting = false
+    private var followOthers = true      // also follow other characters' lines
+    private var training = false         // training read-through: learns your voice faster
+    private var guessFrom = -1           // auto-scrolling from here because it lost you (-1: not guessing)
+    private var guessAcc = 0.0
+    private var lastHeardMoveAt = 0L     // last time your place moved because it recognised you
+    private var lineEnterAt = 0L         // when you started the current line (for per-line timing)
+    private var lineEnterKey = ""
+    private var timing = JSONObject()    // line key -> usual milliseconds per word for you
+    private val guessSpan = ForegroundColorSpan(Color.parseColor("#FFB86B"))
+    private val guessItalic = StyleSpan(Typeface.ITALIC)
+    private var commsDevice = false      // a Bluetooth microphone is routed in
     private val log = java.util.ArrayDeque<String>()   // recent events, for "Send a report"
     private var updateBuild = 0                         // a newer build that's ready to download
     private val APK_URL = "https://github.com/personal-project-maker/lines/releases/download/follow-latest/LinesFollow.apk"
@@ -175,6 +186,8 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         locked = prefs.getBoolean("locked", false)
         engine = prefs.getString("engine", "vosk") ?: "vosk"
         Words.sensitivity = prefs.getInt("sens", 1)
+        followOthers = prefs.getBoolean("followOthers", true)
+        timing = try { JSONObject(prefs.getString("timing", "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
         loadLearned()
         note("App started, version ${versionName()}, engine $engine, mic ${prefs.getString("mic", "phone")}")
         checkForUpdate()
@@ -365,6 +378,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         rehearse.add(0, 5, 3, "Lines I've looked at")
         rehearse.add(0, 8, 4, "Read other characters aloud").setCheckable(true).setChecked(readOn)
         rehearse.add(0, 13, 5, "Lock for performance")
+        rehearse.add(0, 22, 6, if (training) "Stop the training read-through" else "Training read-through").setCheckable(true).setChecked(training)
         val scriptMenu: SubMenu = m.menu.addSubMenu(0, 0, 2, "Script")
         scriptMenu.add(0, 12, 0, "Show notes").setCheckable(true).setChecked(showNotes)
         scriptMenu.add(0, 1, 1, "Load a script")
@@ -379,6 +393,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         settings.add(0, 18, 2, "Microphone")
         settings.add(0, 16, 3, "Speech recogniser")
         settings.add(0, 19, 4, "Following sensitivity")
+        settings.add(0, 23, 4, "Follow other characters' lines too").setCheckable(true).setChecked(followOthers)
         settings.add(0, 17, 5, "Forget what it's learned about my voice")
         settings.add(0, 20, 6, "Send a report")
         settings.add(0, 21, 7, "Version ${versionName()}: check for updates")
@@ -406,6 +421,8 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                 20 -> sendReport()
                 21 -> checkForUpdate(manual = true)
                 30 -> downloadUpdate()
+                22 -> toggleTraining()
+                23 -> setFollowOthers(!followOthers)
             }
             true
         }
@@ -413,16 +430,43 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     }
 
     // ---------------- microphone ----------------
+    private fun micLabel(d: AudioDeviceInfo): String {
+        val kind = when (d.type) {
+            AudioDeviceInfo.TYPE_BUILTIN_MIC -> "Phone's own microphone"
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "Bluetooth (call quality)"
+            AudioDeviceInfo.TYPE_WIRED_HEADSET -> "Plugged-in headset"
+            AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE -> "USB microphone"
+            else -> if (Build.VERSION.SDK_INT >= 31 && d.type == AudioDeviceInfo.TYPE_BLE_HEADSET) "Bluetooth LE" else "Microphone"
+        }
+        val name = d.productName?.toString()?.trim().orEmpty()
+        return if (name.isEmpty() || d.type == AudioDeviceInfo.TYPE_BUILTIN_MIC) kind else "$kind: $name"
+    }
+
+    private fun usableMics(): List<AudioDeviceInfo> {
+        val am = getSystemService(AUDIO_SERVICE) as AudioManager
+        val ok = mutableSetOf(AudioDeviceInfo.TYPE_BUILTIN_MIC, AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE)
+        if (Build.VERSION.SDK_INT >= 31) ok.add(AudioDeviceInfo.TYPE_BLE_HEADSET)
+        // one entry per microphone (phones list their built-in microphones more than once)
+        val seen = HashSet<String>()
+        return am.getDevices(AudioManager.GET_DEVICES_INPUTS).filter { it.type in ok && seen.add(micLabel(it)) }
+    }
+
     private fun chooseMic() {
-        val names = arrayOf("Phone's own microphone (recommended)", "Plugged-in or USB microphone", "Let Android choose")
-        val keys = arrayOf("phone", "wired", "auto")
-        val cur = keys.indexOf(prefs.getString("mic", "phone")).coerceAtLeast(0)
+        val mics = usableMics()
+        val labels = ArrayList<String>(); labels.add("Let Android choose"); labels.addAll(mics.map { micLabel(it) })
+        val curLabel = prefs.getString("micLabel", "Phone's own microphone")
+        val cur = labels.indexOf(curLabel).let { if (it < 0) (if (prefs.getString("mic", "phone") == "auto") 0 else 1) else it }
         val nr = prefs.getBoolean("nr", true)
         AlertDialog.Builder(this)
             .setTitle("Microphone")
-            .setSingleChoiceItems(names, cur) { d, which ->
-                prefs.edit().putString("mic", keys[which]).apply(); d.dismiss()
-                note("Microphone set to ${keys[which]}"); stopListening(); startListening()
+            .setSingleChoiceItems(labels.toTypedArray(), cur) { d, which ->
+                if (which == 0) prefs.edit().putString("mic", "auto").remove("micLabel").apply()
+                else prefs.edit().putString("mic", "chosen").putString("micLabel", labels[which]).apply()
+                d.dismiss()
+                note("Microphone set to ${labels[which]}")
+                if (which > 0 && (labels[which].startsWith("Bluetooth"))) toast("Bluetooth microphones use call-quality sound, and feeds will play through the headset like a call. Compare it with the phone's microphone.")
+                stopListening(); startListening()
             }
             .setNeutralButton(if (nr) "Turn noise reduction off" else "Turn noise reduction on") { _, _ ->
                 prefs.edit().putBoolean("nr", !nr).apply(); stopListening(); startListening()
@@ -433,15 +477,41 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         if (engine == "android") toast("This only affects the built-in recogniser. Android's own picks its microphone itself.")
     }
 
-    /** The input to record from, by the Microphone setting. Null means let Android choose. */
+    /** The microphone to record from, by the Microphone setting. Null means let Android choose. */
     private fun chosenInput(): AudioDeviceInfo? {
-        val pref = prefs.getString("mic", "phone")
-        if (pref == "auto") return null
+        if (prefs.getString("mic", "phone") == "auto") return null
+        val want = prefs.getString("micLabel", "Phone's own microphone")
+        val mics = usableMics()
+        return mics.firstOrNull { micLabel(it) == want } ?: mics.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }.also {
+            if (want != "Phone's own microphone") note("Chosen microphone \"$want\" isn't connected; using the phone's own")
+        }
+    }
+
+    /** Bluetooth microphones only send sound while routed like a call. */
+    private fun routeBluetooth(dev: AudioDeviceInfo?) {
         val am = getSystemService(AUDIO_SERVICE) as AudioManager
-        val ins = am.getDevices(AudioManager.GET_DEVICES_INPUTS)
-        return if (pref == "wired") ins.firstOrNull { it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || it.type == AudioDeviceInfo.TYPE_USB_HEADSET || it.type == AudioDeviceInfo.TYPE_USB_DEVICE }
-            ?: ins.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
-        else ins.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+        val bt = dev != null && (dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || (Build.VERSION.SDK_INT >= 31 && dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET))
+        if (!bt) { unrouteBluetooth(); return }
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                val c = am.availableCommunicationDevices.firstOrNull { it.type == dev!!.type && it.productName == dev.productName }
+                    ?: am.availableCommunicationDevices.firstOrNull { it.type == dev!!.type || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+                if (c != null) { am.setCommunicationDevice(c); commsDevice = true }
+            } else {
+                @Suppress("DEPRECATION") run { am.mode = AudioManager.MODE_IN_COMMUNICATION; am.startBluetoothSco(); am.isBluetoothScoOn = true }
+                commsDevice = true
+            }
+        } catch (e: Exception) { note("Couldn't route the Bluetooth microphone: ${e.message}") }
+    }
+
+    private fun unrouteBluetooth() {
+        if (!commsDevice) return
+        commsDevice = false
+        val am = getSystemService(AUDIO_SERVICE) as AudioManager
+        try {
+            if (Build.VERSION.SDK_INT >= 31) am.clearCommunicationDevice()
+            else @Suppress("DEPRECATION") run { am.stopBluetoothSco(); am.isBluetoothScoOn = false; am.mode = AudioManager.MODE_NORMAL }
+        } catch (_: Exception) {}
     }
 
     // ---------------- following sensitivity ----------------
@@ -856,7 +926,12 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
             T = (tail.takeLast(4) + h).takeLast(10)
         }
         val np = fm.locate(T, p)
-        if (np != null) setPos(np, read = true)
+        if (np != null) {
+            endGuess()
+            setPos(np, read = true)
+            lastHeardMoveAt = System.currentTimeMillis()
+            noteLineTiming()
+        }
         if (fm.lastMatched) lostBuf.clear()
         else if (findAgain(fm, h, final)) return
         if (final) note("Heard \"${raw.replace("[unk]", "").trim().take(80)}\" -> word $p")
@@ -1321,6 +1396,8 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         override fun run() {
             handler.postDelayed(this, 250)
             val now = System.currentTimeMillis()
+            guessTick(now)
+            updateLight(now)
             // Near the end of your line and quiet for a second: count the line as finished,
             // so the next character's line is read even if the last word wasn't recognised.
             if (readOn && !paused && speech != null && readingBlock == 0) {
@@ -1353,6 +1430,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     }
 
     private fun speakFeed(words0: String, countAsLook: Boolean) {
+        if (training) return
         val text = words0.trim()
         if (text.isEmpty()) return
         if (countAsLook) {
@@ -1442,7 +1520,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         override fun run() {
             handler.postDelayed(this, 1000)
             watchdog()
-            if (script == null || paused || (speech == null && readingBlock == 0)) { showTimer(); return }
+            if (script == null || paused || training || (speech == null && readingBlock == 0)) { showTimer(); return }
             val fm = model ?: return
             val r = currentRun()
             r.put("secs", r.optInt("secs", 0) + 1)
@@ -2141,7 +2219,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         if (pairs.isEmpty()) return
         for ((e, h) in pairs) {
             val hs = learnedCounts.optJSONObject(e) ?: JSONObject().also { learnedCounts.put(e, it) }
-            val n = hs.optInt(h, 0) + 1
+            val n = hs.optInt(h, 0) + (if (training) 2 else 1)
             hs.put(h, n)
             if (n >= 2) Words.learned.getOrPut(e) { HashSet() }.add(h)
         }
@@ -2181,19 +2259,129 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         if (final) { lostBuf.addAll(h); while (lostBuf.size > 16) lostBuf.removeAt(0) }
         val probe = (if (final) lostBuf else lostBuf + h).takeLast(12)
         val now = System.currentTimeMillis()
-        if (probe.size < 6 || (!final && now - lastGlobalTry < 500)) return false
+        if (probe.size < 4 || (!final && now - lastGlobalTry < 500)) return false
         lastGlobalTry = now
-        val np = fm.locateAnywhere(probe, p) ?: return false
-        if (kotlin.math.abs(np - p) <= 12) return false
+        // someone else's line (live or recorded): you're at the start of your next line after it
+        if (followOthers) fm.locateCue(probe, p)?.let { cp ->
+            lostBuf.clear(); endGuess()
+            lastHeardMoveAt = now
+            if (cp != p) {
+                tail.clear(); uttStart = -1
+                note("Heard another character's line: word $p -> $cp")
+                lastArrival = cp
+                setPos(cp, smooth = true, force = true)
+            }
+            return true
+        }
+        val np = fm.locateAhead(probe, p) ?: (if (probe.size >= 6) fm.locateAnywhere(probe, p) else null) ?: return false
+        if (kotlin.math.abs(np - p) <= 2) return false
+        endGuess()
         lostBuf.clear()
         tail.clear()
         uttStart = -1
         cancelReading(false)
         grammarCenter = -100000
-        note("Lost, found again by searching the whole script: word $p -> $np")
+        note("Lost, found again: word $p -> $np")
+        lastHeardMoveAt = now
         lastArrival = np            // you're already speaking: don't read the cues you skipped
         setPos(np, smooth = false, force = true)
         return true
+    }
+
+    // ---------------- auto-scroll while lost, at your own pace ----------------
+    private fun lineKey(u: LineUnit) = "${u.sceneIdx}.${u.itemIdx}"
+
+    /** Your usual milliseconds per word: for this line if known, else your overall pace. */
+    private fun msPerWord(u: LineUnit?): Double {
+        if (u != null) timing.optDouble(lineKey(u), -1.0).let { if (it > 0) return it }
+        return timing.optDouble("_all", 380.0)
+    }
+
+    /** When a line finishes by recognition, remember how long it took per word. */
+    private fun noteLineTiming() {
+        val fm = model ?: return
+        val now = System.currentTimeMillis()
+        val u = fm.unitAt(minOf(p, fm.E.size - 1))
+        // finished the previous line?
+        if (lineEnterKey.isNotEmpty() && (u == null || lineKey(u) != lineEnterKey)) {
+            val prev = fm.units.firstOrNull { lineKey(it) == lineEnterKey }
+            if (prev != null && guessFrom < 0) {
+                val words = prev.end - prev.start
+                val per = (now - lineEnterAt).toDouble() / max(1, words)
+                if (words >= 3 && per in 150.0..1500.0) {
+                    val old = timing.optDouble(lineEnterKey, -1.0)
+                    timing.put(lineEnterKey, if (old > 0) old * 0.6 + per * 0.4 else per)
+                    val all = timing.optDouble("_all", -1.0)
+                    timing.put("_all", if (all > 0) all * 0.8 + per * 0.2 else per)
+                    prefs.edit().putString("timing", timing.toString()).apply()
+                }
+            }
+            lineEnterKey = ""
+        }
+        if (u != null && lineEnterKey.isEmpty() && p > u.start) { lineEnterKey = lineKey(u); lineEnterAt = now }
+    }
+
+    /** Called often: if you're talking but it can't place you, keep moving at your pace through this line. */
+    private fun guessTick(now: Long) {
+        val fm = model ?: return
+        if (paused || speech == null || readingBlock != 0 || training) { endGuess(); return }
+        val talking = now - lastVoiceAt < 1200
+        if (!talking) return
+        if (guessFrom < 0 && now - lastHeardMoveAt < 2000) return
+        val u = fm.unitAt(minOf(p, fm.E.size - 1)) ?: return
+        if (p >= u.end) return
+        if (guessFrom < 0) { guessFrom = p; guessAcc = 0.0; note("Lost you; auto-scrolling from word $p") }
+        guessAcc += 250.0 / msPerWord(u)
+        if (guessAcc >= 1.0) {
+            val step = guessAcc.toInt(); guessAcc -= step
+            val np = minOf(u.end, p + step)
+            if (np != p) { setPos(np); markGuess() }
+        }
+    }
+
+    private fun endGuess() {
+        if (guessFrom < 0) return
+        guessFrom = -1
+        (text.text as? Spannable)?.let { it.removeSpan(guessSpan); it.removeSpan(guessItalic) }
+    }
+
+    /** Shows the words it moved past without hearing as "guessed". */
+    private fun markGuess() {
+        val sp = text.text as? Spannable ?: return
+        if (guessFrom < 0) return
+        val a = words.firstOrNull { it.from >= guessFrom && it.from < it.to } ?: return
+        val b = words.lastOrNull { it.to <= p && it.from < it.to } ?: return
+        if (b.charEnd <= a.charStart) return
+        sp.setSpan(guessSpan, a.charStart, b.charEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        sp.setSpan(guessItalic, a.charStart, b.charEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+    }
+
+    /** Green: locked on. Amber: guessing or looking for you. Grey: not listening. */
+    private fun updateLight(now: Long) {
+        if (speech == null || !statusLive) return
+        val unsure = guessFrom >= 0 || lostBuf.size >= 3 || (now - lastVoiceAt < 1500 && now - lastHeardMoveAt > 4000)
+        (dot.background as GradientDrawable).setColor(if (unsure) Color.parseColor("#FFB86B") else OK)
+        dot.contentDescription = if (unsure) "Not sure where you are" else "Following you"
+    }
+
+    // ---------------- training read-through ----------------
+    private fun toggleTraining() {
+        training = !training
+        note("Training ${if (training) "on" else "off"}")
+        if (training) AlertDialog.Builder(this)
+            .setTitle("Training read-through")
+            .setMessage("Read the script through calmly, at your normal pace. It learns how the recogniser hears your voice from every phrase, instead of waiting for mistakes to repeat. Feeds, looks and run times are paused while training. Turn it off from the Menu when you've finished.")
+            .setPositiveButton("Start", null)
+            .show()
+        else toast("Training finished. It learned ${Words.learned.values.sumOf { it.size }} words.")
+        setStatus(if (training) "Training: read through calmly" else statusText, statusLive)
+    }
+
+    private fun setFollowOthers(on: Boolean) {
+        followOthers = on
+        prefs.edit().putBoolean("followOthers", on).apply()
+        grammarCenter = -100000; maybeUpdateGrammar()
+        toast(if (on) "Following other characters' lines too" else "Following only your lines")
     }
 
     /** Keeps the recogniser listening for the stretch of script around you. */
@@ -2204,7 +2392,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         (speech as? AndroidLoop)?.bias = fm.linesAhead(p)
         val m = speech as? MicLoop ?: return
         val vm = voskModel ?: return
-        val g = fm.windowGrammar(p)
+        val g = fm.windowGrammar(p, cues = followOthers)
         thread {
             val r = try { Recognizer(vm, 16000f, g) } catch (_: Throwable) { null } ?: return@thread
             m.offer(r)
@@ -2249,7 +2437,9 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
             val ar = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, rate, AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT, max(min, rate * 2 * 4))
             if (ar.state != AudioRecord.STATE_INITIALIZED) { ar.release(); return false }
-            chosenInput()?.let { dev -> try { ar.setPreferredDevice(dev) } catch (_: Exception) {} }
+            val dev = chosenInput()
+            routeBluetooth(dev)
+            dev?.let { d -> try { ar.setPreferredDevice(d) } catch (_: Exception) {} }
             var ns: NoiseSuppressor? = null; var agc: AutomaticGainControl? = null
             if (prefs.getBoolean("nr", true)) {
                 try { if (NoiseSuppressor.isAvailable()) ns = NoiseSuppressor.create(ar.audioSessionId)?.also { it.enabled = true } } catch (_: Exception) {}
@@ -2379,7 +2569,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         val vm = voskModel ?: return
         if (starting) return
         starting = true
-        val grammar = fm.windowGrammar(p)
+        val grammar = fm.windowGrammar(p, cues = followOthers)
         setStatus("Starting to listen...", false)
         thread {
             val rec = try { Recognizer(vm, 16000f, grammar) } catch (e: Exception) { null }
@@ -2398,6 +2588,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
 
     private fun stopListening() {
         try { speech?.stop() } catch (_: Exception) {}   // the loop closes its own recognisers
+        unrouteBluetooth()
         speech = null
         recognizer = null
     }
