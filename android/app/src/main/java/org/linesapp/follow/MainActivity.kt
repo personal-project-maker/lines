@@ -791,9 +791,11 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         var target = now?.charStart ?: sp.length
         if (u != null && p == u.start && u.anchorChar >= 0) target = u.anchorChar
         if (moved || force) scrollToChar(target, smooth)
-        if (moved) { lastMoveAt = System.currentTimeMillis(); checkAlwaysFeed(old); maybeUpdateGrammar() }
+        if (moved) { lastMoveAt = System.currentTimeMillis(); maybeUpdateGrammar() }
         scheduleState()
         if (read && readOn && p != lastArrival) maybeRead()
+        // after any reading has started, so a feed at a line's start waits for the other characters
+        if (moved) checkAlwaysFeed(old)
     }
 
     private fun scrollToChar(c: Int, smooth: Boolean) {
