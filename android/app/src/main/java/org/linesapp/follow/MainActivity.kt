@@ -1553,7 +1553,8 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
             if ((!speaking && now - blockStartedAt > 4000) || now - blockStartedAt > 120000) blockDone("b$readingBlock-end")
             return
         }
-        if (!paused && visible && model != null && (voskModel != null || engine == "android") && speech == null && hasMic()) startListening()
+        if (!paused && visible && model != null && speech == null && hasMic() && !starting &&
+            (engine == "android" || (engine == "vosk" && voskModel != null) || (sherpa != null && sherpaFor == specFor(engine)?.dir))) startListening()
     }
 
     private fun clock(secs: Int): String = if (secs >= 3600) "%d:%02d:%02d".format(secs / 3600, secs / 60 % 60, secs % 60) else "%d:%02d".format(secs / 60, secs % 60)
@@ -2111,52 +2112,60 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
 
     // ---------------- speech (Vosk, fully offline) ----------------
     // ---------------- the speech model: downloaded once, kept across app updates ----------------
-    private val MODEL_DIR = "vosk-en-us-0.22-lgraph"
-    private val MODEL_URLS = listOf(
-        "https://github.com/personal-project-maker/lines/releases/download/speech-model/vosk-model-en-us-0.22-lgraph.zip",
-        "https://alphacephei.com/vosk/models/vosk-model-en-us-0.22-lgraph.zip")
+    /** A speech model downloaded once and kept on the phone. */
+    private class ModelSpec(val dir: String, val label: String, val fallback: String? = null) {
+        val urls: List<String> get() = listOf("https://github.com/personal-project-maker/lines/releases/download/speech-model/$dir.zip") + listOfNotNull(fallback)
+    }
+    private val VOSK = ModelSpec("vosk-model-en-us-0.22-lgraph", "built-in speech model", "https://alphacephei.com/vosk/models/vosk-model-en-us-0.22-lgraph.zip")
+    private val KROKO = ModelSpec("sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06", "strong offline speech model")
+    private val NEMO = ModelSpec("sherpa-onnx-nemotron-speech-streaming-en-0.6b-int8-2026-01-14", "strongest offline speech model")
 
-    private fun modelDir() = File(filesDir, MODEL_DIR)
-    private fun modelReady() = File(modelDir(), ".complete").exists()
+    private fun modelDir(m: ModelSpec) = if (m === VOSK) File(filesDir, "vosk-en-us-0.22-lgraph") else File(filesDir, m.dir)
+    private fun modelReady(m: ModelSpec) = File(modelDir(m), ".complete").exists()
+    private fun specFor(e: String): ModelSpec? = when (e) { "vosk" -> VOSK; "kroko" -> KROKO; "nemo" -> NEMO; else -> null }
 
     private fun loadSpeechModel() {
-        if (!modelReady()) { offerModelDownload(); return }
+        val spec = specFor(engine) ?: return            // Google's recogniser needs no download
+        if (!modelReady(spec)) { offerModelDownload(spec); return }
+        if (loadingModel) return
+        loadingModel = true
         setStatus("Getting the speech model ready...", false)
         thread {
             try {
-                File(filesDir, "model").let { old -> if (old.exists()) old.deleteRecursively() } // the old small model
-                val m = Model(modelDir().absolutePath)
-                runOnUiThread {
-                    voskModel = m
-                    if (model != null) setStatus("Ready", false)
-                    startListening()
+                if (spec === VOSK) {
+                    File(filesDir, "model").let { old -> if (old.exists()) old.deleteRecursively() } // the old small model
+                    val m = Model(modelDir(spec).absolutePath)
+                    runOnUiThread { loadingModel = false; voskModel = m; if (model != null) setStatus("Ready", false); startListening() }
+                } else {
+                    val r = buildSherpa(spec)
+                    runOnUiThread { loadingModel = false; sherpa?.release(); sherpa = r; sherpaFor = spec.dir; if (model != null) setStatus("Ready", false); startListening() }
                 }
             } catch (e: Throwable) {
-                runOnUiThread { setStatus("Couldn't load the speech model: ${e.message}", false) }
+                runOnUiThread { loadingModel = false; setStatus("Couldn't load the speech model: ${e.message}", false); note("Model load failed: ${e.message}") }
             }
         }
     }
 
-    private fun offerModelDownload() {
+    private fun offerModelDownload(spec: ModelSpec) {
         if (modelAsked) return
         modelAsked = true
         val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
         if (cm.isActiveNetworkMetered) {
             AlertDialog.Builder(this)
-                .setTitle("Download the speech model?")
-                .setMessage("Lines Follow needs its speech model once (about 130MB). You're on mobile data. Download now, or wait for Wi-Fi?")
-                .setPositiveButton("Download now") { _, _ -> downloadModel() }
+                .setTitle("Download the ${spec.label}?")
+                .setMessage("Lines Follow needs to download the ${spec.label} once (it's large). You're on mobile data. Download now, or wait for Wi-Fi?")
+                .setPositiveButton("Download now") { _, _ -> downloadModel(spec) }
                 .setNegativeButton("Wait for Wi-Fi") { _, _ -> modelAsked = false; setStatus("Speech model not downloaded yet. It will ask again when you reopen the app.", false) }
                 .setCancelable(false)
                 .show()
-        } else downloadModel()
+        } else downloadModel(spec)
     }
 
-    private fun downloadModel() {
-        setStatus("Downloading the speech model (one time only)...", false)
+    private fun downloadModel(spec: ModelSpec) {
+        setStatus("Downloading the ${spec.label} (one time only)...", false)
         thread {
             var lastErr = ""
-            for (url in MODEL_URLS) {
+            for (url in spec.urls) {
                 try {
                     val tmp = File(cacheDir, "model.zip")
                     var conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
@@ -2178,11 +2187,11 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                             val n = input.read(buf); if (n < 0) break
                             out.write(buf, 0, n); got += n
                             if (total > 0) { val pct = (got * 100 / total).toInt(); if (pct != lastPct) { lastPct = pct
-                                runOnUiThread { setStatus("Downloading the speech model (one time only): $pct%", false) } } }
+                                runOnUiThread { setStatus("Downloading the ${spec.label} (one time only): $pct%", false) } } }
                         }
                     } }
                     runOnUiThread { setStatus("Unpacking the speech model...", false) }
-                    val dest = modelDir(); val work = File(filesDir, "$MODEL_DIR.part")
+                    val dest = modelDir(spec); val work = File(dest.path + ".part")
                     work.deleteRecursively(); work.mkdirs()
                     java.util.zip.ZipInputStream(java.io.BufferedInputStream(java.io.FileInputStream(tmp))).use { z ->
                         while (true) {
@@ -2198,7 +2207,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                     dest.deleteRecursively()
                     if (!work.renameTo(dest)) throw Exception("couldn't save the model")
                     File(dest, ".complete").writeText("ok")
-                    runOnUiThread { loadSpeechModel() }
+                    runOnUiThread { modelAsked = false; loadSpeechModel() }
                     return@thread
                 } catch (e: Throwable) {
                     lastErr = e.message ?: e.javaClass.simpleName
@@ -2245,14 +2254,23 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
 
     // ---------------- which recogniser ----------------
     private fun chooseEngine() {
-        val names = arrayOf("Built-in (offline, listens for your script)", "Android's own (Samsung/Google, offline if the language is downloaded)")
+        val keys = arrayOf("android", "kroko", "nemo", "vosk")
+        val names = arrayOf(
+            "Google: online when there's internet, on the phone when not (recommended)",
+            "Strong offline: keeps up, no internet needed (one-time download)",
+            "Strongest offline: most accurate offline, bigger download, uses more battery",
+            "Basic built-in (the first one)")
         AlertDialog.Builder(this)
             .setTitle("Speech recogniser")
-            .setSingleChoiceItems(names, if (engine == "android") 1 else 0) { d, which ->
-                engine = if (which == 1) "android" else "vosk"
-                prefs.edit().putString("engine", engine).apply()
+            .setSingleChoiceItems(names, keys.indexOf(engine).coerceAtLeast(0)) { d, which ->
                 d.dismiss()
-                stopListening(); startListening()
+                engine = keys[which]
+                prefs.edit().putString("engine", engine).apply()
+                note("Recogniser set to $engine")
+                stopListening()
+                val spec = specFor(engine)
+                if (spec == null || (spec === VOSK && voskModel != null) || (spec !== VOSK && sherpaFor == spec.dir && sherpa != null)) startListening()
+                else { modelAsked = false; loadSpeechModel() }
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -2490,18 +2508,129 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         }
     }
 
+    private var sherpa: com.k2fsa.sherpa.onnx.OnlineRecognizer? = null
+    private var sherpaFor = ""
+    @Volatile private var loadingModel = false
+
+    private fun buildSherpa(spec: ModelSpec): com.k2fsa.sherpa.onnx.OnlineRecognizer {
+        val d = modelDir(spec).absolutePath
+        val kroko = spec === KROKO
+        val tr = if (kroko) com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig(encoder = "$d/encoder.onnx", decoder = "$d/decoder.onnx", joiner = "$d/joiner.onnx")
+            else com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig(encoder = "$d/encoder.int8.onnx", decoder = "$d/decoder.int8.onnx", joiner = "$d/joiner.int8.onnx")
+        val mc = com.k2fsa.sherpa.onnx.OnlineModelConfig(transducer = tr, tokens = "$d/tokens.txt", numThreads = if (kroko) 2 else 4,
+            modelType = if (kroko) "zipformer2" else "")
+        val cfg = com.k2fsa.sherpa.onnx.OnlineRecognizerConfig(
+            featConfig = com.k2fsa.sherpa.onnx.FeatureConfig(sampleRate = 16000, featureDim = 80),
+            modelConfig = mc,
+            // a phrase ends after about 0.8 seconds of quiet once you've spoken
+            endpointConfig = com.k2fsa.sherpa.onnx.EndpointConfig(
+                rule1 = com.k2fsa.sherpa.onnx.EndpointRule(false, 2.0f, 0.0f),
+                rule2 = com.k2fsa.sherpa.onnx.EndpointRule(true, 0.8f, 0.0f),
+                rule3 = com.k2fsa.sherpa.onnx.EndpointRule(false, 0.0f, 15.0f)),
+            enableEndpoint = true,
+            decodingMethod = "greedy_search")
+        return com.k2fsa.sherpa.onnx.OnlineRecognizer(null, cfg)
+    }
+
+    /** The stronger offline recogniser: streams words as you speak. */
+    inner class SherpaLoop(private val rec: com.k2fsa.sherpa.onnx.OnlineRecognizer) : Mic {
+        @Volatile private var running = true
+        private var thread: Thread? = null
+
+        @SuppressLint("MissingPermission")
+        fun start(): Boolean {
+            val rate = 16000
+            val min = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            val ar = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, rate, AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT, max(min, rate * 2 * 4))
+            if (ar.state != AudioRecord.STATE_INITIALIZED) { ar.release(); return false }
+            val dev = chosenInput()
+            routeBluetooth(dev)
+            dev?.let { d -> try { ar.setPreferredDevice(d) } catch (_: Exception) {} }
+            var ns: NoiseSuppressor? = null; var agc: AutomaticGainControl? = null
+            if (prefs.getBoolean("nr", true)) {
+                try { if (NoiseSuppressor.isAvailable()) ns = NoiseSuppressor.create(ar.audioSessionId)?.also { it.enabled = true } } catch (_: Exception) {}
+                try { if (AutomaticGainControl.isAvailable()) agc = AutomaticGainControl.create(ar.audioSessionId)?.also { it.enabled = true } } catch (_: Exception) {}
+            }
+            ar.startRecording()
+            note("Microphone started (strong recogniser): ${try { ar.routedDevice?.let { "${it.type}:${it.productName}" } } catch (_: Exception) { null }}")
+            thread = Thread {
+                val buf = ShortArray(rate / 10)
+                val f = FloatArray(buf.size)
+                val stream = rec.createStream()
+                var last = ""
+                try {
+                    while (running) {
+                        val n = ar.read(buf, 0, buf.size)
+                        if (n < 0) throw IllegalStateException("the microphone stopped working (error $n)")
+                        if (n == 0) continue
+                        for (i in 0 until n) f[i] = buf[i] / 32768f
+                        stream.acceptWaveform(if (n == f.size) f else f.copyOf(n), rate)
+                        while (rec.isReady(stream)) rec.decode(stream)
+                        val t = rec.getResult(stream).text.trim().lowercase()
+                        if (t != last) { last = t; val js = JSONObject().put("partial", t).toString(); handler.post { if (running) onPartialResult(js) } }
+                        if (rec.isEndpoint(stream)) {
+                            if (t.isNotEmpty()) { val js = JSONObject().put("text", t).toString(); handler.post { if (running) onResult(js) } }
+                            rec.reset(stream); last = ""
+                        }
+                    }
+                } catch (e: Exception) {
+                    handler.post { if (running) onError(e) }
+                } finally {
+                    try { ar.stop() } catch (_: Exception) {}
+                    try { ns?.release() } catch (_: Exception) {}
+                    try { agc?.release() } catch (_: Exception) {}
+                    ar.release()
+                    try { stream.release() } catch (_: Throwable) {}
+                }
+            }
+            thread?.start()
+            return true
+        }
+
+        override fun stop() {
+            running = false
+            try { thread?.join(800) } catch (_: Exception) {}
+        }
+    }
+
     /** Android's own recogniser, restarted after each phrase so it keeps listening. */
     inner class AndroidLoop : Mic {
         private var sr: SpeechRecognizer? = null
+        private var srOnline: SpeechRecognizer? = null
+        private var offlineUntil = 0L          // after a network problem, stay offline for a while
+        var usingOnline = false
         @Volatile private var running = true
         var bias: ArrayList<String> = ArrayList()
 
         fun start(): Boolean {
-            if (Build.VERSION.SDK_INT < 31) return false
-            if (!SpeechRecognizer.isOnDeviceRecognitionAvailable(this@MainActivity)) return false
-            val r = SpeechRecognizer.createOnDeviceSpeechRecognizer(this@MainActivity)
-            sr = r
-            r.setRecognitionListener(object : android.speech.RecognitionListener {
+            if (Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(this@MainActivity))
+                sr = SpeechRecognizer.createOnDeviceSpeechRecognizer(this@MainActivity)
+            if (prefs.getBoolean("onlineOk", true) && SpeechRecognizer.isRecognitionAvailable(this@MainActivity)) {
+                val google = android.content.ComponentName("com.google.android.googlequicksearchbox", "com.google.android.voicesearch.serviceapi.GoogleRecognitionService")
+                srOnline = try {
+                    packageManager.getPackageInfo(google.packageName, 0)
+                    SpeechRecognizer.createSpeechRecognizer(this@MainActivity, google)
+                } catch (_: Exception) { SpeechRecognizer.createSpeechRecognizer(this@MainActivity) }
+            }
+            if (sr == null && srOnline == null) return false
+            sr?.setRecognitionListener(listener())
+            srOnline?.setRecognitionListener(listener())
+            listen()
+            return true
+        }
+
+        private fun online(): Boolean {
+            if (srOnline == null || System.currentTimeMillis() < offlineUntil) return false
+            if (sr == null) return true
+            return try {
+                val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+                val caps = cm.getNetworkCapabilities(cm.activeNetwork)
+                caps != null && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            } catch (_: Exception) { false }
+        }
+
+        private fun listener() = object : android.speech.RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {}
                 override fun onBeginningOfSpeech() {}
                 override fun onRmsChanged(rmsdB: Float) {}
@@ -2518,6 +2647,10 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                 }
                 override fun onError(error: Int) {
                     if (!running) return
+                    if (usingOnline && error in intArrayOf(SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT, SpeechRecognizer.ERROR_SERVER)) {
+                        if (sr != null) { offlineUntil = System.currentTimeMillis() + 30000; note("Google online failed ($error); using offline for 30 seconds") }
+                        listen(); return
+                    }
                     when (error) {
                         SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> listen()
                         SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED, SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> {
@@ -2528,10 +2661,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                         else -> handler.postDelayed({ listen() }, if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 300L else 800L)
                     }
                 }
-            })
-            listen()
-            return true
-        }
+            }
 
         private fun listen() {
             if (!running) return
@@ -2539,17 +2669,18 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
             i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-GB")
             i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            i.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            val on = online()
+            if (on != usingOnline) { usingOnline = on; note("Google recogniser now ${if (on) "online" else "offline"}") }
+            i.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, !on)
             i.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
             if (Build.VERSION.SDK_INT >= 33 && bias.isNotEmpty()) i.putStringArrayListExtra(RecognizerIntent.EXTRA_BIASING_STRINGS, bias)
-            try { sr?.startListening(i) } catch (_: Exception) { handler.postDelayed({ listen() }, 800) }
+            try { (if (on) srOnline else sr)?.startListening(i) } catch (_: Exception) { handler.postDelayed({ listen() }, 800) }
         }
 
         override fun stop() {
             running = false
-            try { sr?.cancel() } catch (_: Exception) {}
-            try { sr?.destroy() } catch (_: Exception) {}
-            sr = null
+            for (r in listOf(sr, srOnline)) { try { r?.cancel() } catch (_: Exception) {}; try { r?.destroy() } catch (_: Exception) {} }
+            sr = null; srOnline = null
         }
     }
 
@@ -2562,6 +2693,17 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         }
         grammarCenter = p
         uttStart = -1
+        if (engine == "kroko" || engine == "nemo") {
+            val spec = specFor(engine)!!
+            val r = sherpa
+            if (r == null || sherpaFor != spec.dir) { loadSpeechModel(); return }
+            val l = SherpaLoop(r)
+            if (!l.start()) { setStatus("Couldn't start the microphone", false); return }
+            speech = l
+            lastPartial = ""
+            setStatus("Listening (${if (engine == "nemo") "strongest" else "strong"} offline recogniser). It moves when you speak.", true)
+            return
+        }
         if (engine == "android") {
             val a = AndroidLoop()
             a.bias = fm.linesAhead(p)
@@ -2574,7 +2716,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
             engine = "vosk"
             toast("Android's own recogniser isn't available, so using the built-in one")
         }
-        val vm = voskModel ?: return
+        val vm = voskModel ?: run { if (engine == "vosk") loadSpeechModel(); return }
         if (starting) return
         starting = true
         val grammar = fm.windowGrammar(p, cues = followOthers)
@@ -2683,6 +2825,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         local.stop()
         online.stop()
         try { voskModel?.close() } catch (_: Exception) {}
+        try { sherpa?.release() } catch (_: Throwable) {}
     }
 
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()

@@ -41,6 +41,42 @@ jobs:
               --title "Speech model (downloaded once by the app)" --notes "Used by Lines Follow. You don't need to download this yourself." --latest=false
           fi
 
+      - name: Add the stronger offline recogniser (sherpa-onnx) and publish its models once
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHERPA: v1.13.8
+        run: |
+          set -e
+          # the matching Kotlin interface, from the same release as the native libraries
+          git clone -q --depth 1 --branch "$SHERPA" --filter=blob:none --sparse https://github.com/k2-fsa/sherpa-onnx.git /tmp/sherpa
+          (cd /tmp/sherpa && git sparse-checkout set sherpa-onnx/kotlin-api)
+          mkdir -p android/app/src/main/java/com/k2fsa/sherpa/onnx
+          cp /tmp/sherpa/sherpa-onnx/kotlin-api/*.kt android/app/src/main/java/com/k2fsa/sherpa/onnx/
+          # native libraries for phones
+          gh release view "$SHERPA" --repo k2-fsa/sherpa-onnx --json assets --jq '.assets[].name' | grep -i android | head -20
+          ASSET=$(gh release view "$SHERPA" --repo k2-fsa/sherpa-onnx --json assets --jq '.assets[].name' | grep -E '^sherpa-onnx-v?[0-9.]+-android\.tar\.bz2$' | head -1)
+          echo "Using $ASSET"
+          gh release download "$SHERPA" --repo k2-fsa/sherpa-onnx --pattern "$ASSET" --dir /tmp
+          mkdir -p /tmp/sx && tar xjf "/tmp/$ASSET" -C /tmp/sx
+          find /tmp/sx -name "*.so" | head -20
+          for abi in arm64-v8a armeabi-v7a; do
+            mkdir -p android/app/src/main/jniLibs/$abi
+            find /tmp/sx -path "*$abi*" -name "*.so" -exec cp {} android/app/src/main/jniLibs/$abi/ \;
+          done
+          ls -la android/app/src/main/jniLibs/arm64-v8a
+          # models: repackaged as zip on our own release, downloaded once by the app
+          for M in sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06 sherpa-onnx-nemotron-speech-streaming-en-0.6b-int8-2026-01-14; do
+            if ! gh release view speech-model --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -qx "$M.zip"; then
+              curl -fsSL -o /tmp/$M.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$M.tar.bz2"
+              tar xjf /tmp/$M.tar.bz2 -C /tmp
+              rm -rf /tmp/$M/test_wavs
+              (cd /tmp && zip -qr0 $M.zip $M)
+              ls -la /tmp/$M.zip
+              gh release upload speech-model /tmp/$M.zip --repo "$GITHUB_REPOSITORY"
+              rm -rf /tmp/$M /tmp/$M.tar.bz2 /tmp/$M.zip
+            fi
+          done
+
       - name: Add the remote control page
         run: |
           mkdir -p android/app/src/main/assets/web
