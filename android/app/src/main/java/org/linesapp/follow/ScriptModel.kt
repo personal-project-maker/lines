@@ -444,10 +444,11 @@ class FollowModel(val script: Script) {
         }
         var bestRank = Double.NEGATIVE_INFINITY
         var bestNp = -1
-        for (i in intArrayOf(n, n - 1)) {
+        // the last few heard words may be wrong (recognisers often garble the end of a phrase)
+        for (i in intArrayOf(n, n - 1, n - 2, n - 3)) {
             if (i < 1) continue
             for (j in 1..m) {
-                val v = sc[i][j] - (if (i < n) 0.5 else 0.0)
+                val v = sc[i][j] - 0.5 * (n - i)
                 if (v <= 0 || !endHit[i][j]) continue
                 val np = lo + j
                 val d = np - p

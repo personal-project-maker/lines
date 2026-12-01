@@ -110,6 +110,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     private var training = false         // training read-through: learns your voice faster
     private var guessFrom = -1           // auto-scrolling from here because it lost you (-1: not guessing)
     private var guessAcc = 0.0
+    private var lastMissAt = 0L          // last time it heard words that didn't match where it thought you were
     private var lastHeardMoveAt = 0L     // last time your place moved because it recognised you
     private var lineEnterAt = 0L         // when you started the current line (for per-line timing)
     private var lineEnterKey = ""
@@ -184,7 +185,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         readOn = prefs.getBoolean("readOn", false)
         showNotes = prefs.getBoolean("showNotes", true)
         locked = prefs.getBoolean("locked", false)
-        engine = prefs.getString("engine", "vosk") ?: "vosk"
+        engine = prefs.getString("engine", "android") ?: "android"
         Words.sensitivity = prefs.getInt("sens", 1)
         followOthers = prefs.getBoolean("followOthers", true)
         timing = try { JSONObject(prefs.getString("timing", "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
@@ -915,7 +916,8 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         val fm = model ?: return
         if (paused) return
         val h = Words.toks(raw.replace("[unk]", " ")).filter { it !in Words.FILLER }
-        if (h.isEmpty()) { if (final) uttStart = -1; return }
+        // a lone "the" or "and" is usually noise, not you
+        if (h.isEmpty() || (h.size <= 2 && h.all { it in Words.STOP })) { if (final) uttStart = -1; return }
         if (uttStart < 0) uttStart = p
         val T: List<String>
         if (final) {
@@ -932,6 +934,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
             lastHeardMoveAt = System.currentTimeMillis()
             noteLineTiming()
         }
+        if (!fm.lastMatched) lastMissAt = System.currentTimeMillis()
         if (fm.lastMatched) lostBuf.clear()
         else if (findAgain(fm, h, final)) return
         if (final) note("Heard \"${raw.replace("[unk]", "").trim().take(80)}\" -> word $p")
@@ -1308,7 +1311,10 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         if (ws.isNotEmpty()) { statusView.text = "Listening. Heard: \"$ws\""; statusText = statusView.text.toString() }
     }
 
-    private fun realWords(t: String): Boolean = t.replace("[unk]", " ").isNotBlank()
+    private fun realWords(t: String): Boolean {
+        val ws = Words.toks(t.replace("[unk]", " "))
+        return ws.size >= 3 || ws.any { it !in Words.STOP }
+    }
 
     /** Only speak feeds privately: a hearing aid, Bluetooth earpiece or earphones. Never the phone's speaker. */
     private fun privateAudioConnected(): Boolean {
@@ -1369,6 +1375,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
      * jumped just past it. Each fires once per pass; going back before it re-arms it.
      */
     private fun checkAlwaysFeed(old: Int) {
+        if (old < 0) return   // the app just opened or the script was redrawn: not you arriving
         if (p < old) firedFeeds.entries.removeAll { it.value > p }
         if (readingBlock != 0) return
         for (f in alwaysFeeds()) {
@@ -2327,7 +2334,8 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         if (paused || speech == null || readingBlock != 0 || training) { endGuess(); return }
         val talking = now - lastVoiceAt < 1200
         if (!talking) return
-        if (guessFrom < 0 && now - lastHeardMoveAt < 2000) return
+        // start only when it's heard you say things that don't match, not just a gap between bursts of words
+        if (guessFrom < 0 && (now - lastHeardMoveAt < 2500 || now - lastMissAt > 1500)) return
         val u = fm.unitAt(minOf(p, fm.E.size - 1)) ?: return
         if (p >= u.end) return
         if (guessFrom < 0) { guessFrom = p; guessAcc = 0.0; note("Lost you; auto-scrolling from word $p") }
