@@ -98,7 +98,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     private var lastVoiceAt = 0L      // last time the recogniser heard real words (not just noise)
     private var lastMoveAt = 0L       // last time your place moved
     private var pauseFedPos = -1      // place we already fed after a pause (once per place)
-    private var alwaysFedPos = -1     // place we already gave an always-feed at
+    private val firedFeeds = HashMap<String, Int>()  // always-feeds given this pass: key -> position
     private var feedCounter = 0
     private var blockStartedAt = 0L
     private var grammarCenter = -1000
@@ -765,6 +765,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         val fm = model ?: return
         val np = np0.coerceIn(0, fm.E.size)
         val moved = np != p
+        val old = p
         p = np
         val sp = text.text as? Spannable ?: return
         var now: DispWord? = null
@@ -790,7 +791,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         var target = now?.charStart ?: sp.length
         if (u != null && p == u.start && u.anchorChar >= 0) target = u.anchorChar
         if (moved || force) scrollToChar(target, smooth)
-        if (moved) { lastMoveAt = System.currentTimeMillis(); checkAlwaysFeed(); maybeUpdateGrammar() }
+        if (moved) { lastMoveAt = System.currentTimeMillis(); checkAlwaysFeed(old); maybeUpdateGrammar() }
         scheduleState()
         if (read && readOn && p != lastArrival) maybeRead()
     }
@@ -1082,7 +1083,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         if (readingBlock == 0 || !uid.startsWith("b$readingBlock-")) return
         readingBlock = 0
         lastMoveAt = System.currentTimeMillis()
-        handler.post { checkAlwaysFeed() }
+        handler.post { checkAlwaysFeed(p) }
         val a = afterReadPos
         afterReadPos = -1
         if (a >= 0) setPos(a, read = true)
@@ -1247,9 +1248,9 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     private fun nowWord(): DispWord? { for (w in words) if (w.from < w.to && w.to > p) return w; return null }
 
     /** The next five words from where you are. */
-    private fun nextWords(n: Int = 5): String {
-        val now = nowWord() ?: return ""
-        val start = words.indexOf(now)
+    private fun nextWords(n: Int = 5, fromPos: Int = -1): String {
+        val start = if (fromPos >= 0) words.indexOfFirst { it.from >= fromPos && it.from < it.to }.takeIf { it >= 0 } ?: return ""
+            else { val now = nowWord() ?: return ""; words.indexOf(now) }
         val out = ArrayList<String>()
         var i = start
         while (i < words.size && out.size < n) { if (!words[i].skipped) out.add(words[i].w); i++ }
@@ -1258,15 +1259,59 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
 
     private fun itemOf(w: DispWord): Item? = script?.scenes?.getOrNull(w.si)?.items?.getOrNull(w.ii)
 
-    /** Always-feeds: as you reach the word, before you need it. */
-    private fun checkAlwaysFeed() {
-        if (readingBlock != 0 || p == alwaysFedPos) return
-        val w = nowWord() ?: return
-        if (w.from != p) return
-        val f = itemOf(w)?.feeds?.get(w.wi) ?: return
-        if (!f.always) return
-        alwaysFedPos = p
-        speakFeed(f.text ?: nextWords(), countAsLook = false)
+    /** An always-feed in the script: where it is, the line it's in, and what to say. */
+    private class FeedRef(val key: String, val pos: Int, val lineStart: Int, val lead: Int, val text: String?)
+
+    private fun alwaysFeeds(): List<FeedRef> {
+        val fm = model ?: return emptyList()
+        val out = ArrayList<FeedRef>()
+        for (u in fm.units) {
+            val item = script?.scenes?.getOrNull(u.sceneIdx)?.items?.getOrNull(u.itemIdx) ?: continue
+            if (item.feeds.isEmpty()) continue
+            val firstWi = u.disp.firstOrNull { it.from < it.to }?.wi ?: continue
+            for (d in u.disp) {
+                val f = item.feeds[d.wi] ?: continue
+                if (!f.always) continue
+                // feeds near the start of a line wait for the line; others come 2 words early
+                val lead = if (d.wi - firstWi <= 1) 0 else 2
+                val pos = if (d.from < d.to) d.from else (u.disp.firstOrNull { it.wi > d.wi && it.from < it.to }?.from ?: u.end)
+                out.add(FeedRef("${u.sceneIdx}.${u.itemIdx}.${d.wi}", pos, u.start, lead, f.text))
+            }
+        }
+        return out
+    }
+
+    private fun fireFeed(f: FeedRef) {
+        firedFeeds[f.key] = f.pos
+        note("Always-feed given at word ${f.pos} (you were at $p)")
+        speakFeed(f.text ?: nextWords(fromPos = f.pos), countAsLook = false)
+    }
+
+    /**
+     * Always-feeds: 2 words before the word (or as the line starts), or straight away if your place
+     * jumped just past it. Each fires once per pass; going back before it re-arms it.
+     */
+    private fun checkAlwaysFeed(old: Int) {
+        if (p < old) firedFeeds.entries.removeAll { it.value > p }
+        if (readingBlock != 0) return
+        for (f in alwaysFeeds()) {
+            if (firedFeeds.containsKey(f.key)) continue
+            val from = max(f.lineStart, f.pos - f.lead)
+            when {
+                p in from..(f.pos + 2) -> { fireFeed(f); return }
+                p > f.pos + 2 && old < from -> firedFeeds[f.key] = f.pos   // jumped well past: stay quiet
+            }
+        }
+    }
+
+    /** Backup: within 6 words of an always-feed and following has stopped for 1.5 seconds. */
+    private fun stalledBeforeFeed(now: Long): Boolean {
+        if (now - lastMoveAt < 1500) return false
+        for (f in alwaysFeeds()) {
+            if (firedFeeds.containsKey(f.key)) continue
+            if (p in max(f.lineStart, f.pos - 6)..(f.pos + 2)) { fireFeed(f); return true }
+        }
+        return false
     }
 
     /** Pause feeds: in a pause area, or at a pause feed point, after 4 seconds without progress or words. */
@@ -1285,6 +1330,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                     return
                 }
             }
+            if (!paused && speech != null && readingBlock == 0 && script != null && stalledBeforeFeed(now)) return
             if (paused || speech == null || readingBlock != 0 || script == null || p == pauseFedPos) return
             if (now - max(lastMoveAt, lastVoiceAt) < FEED_PAUSE_MS) return
             val w = nowWord() ?: return
@@ -1327,7 +1373,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         val item = script?.scenes?.getOrNull(si)?.items?.getOrNull(ii) ?: return
         if (item.cue != null || wi < 0) return
         if (f == null) item.feeds.remove(wi) else item.feeds[wi] = f
-        alwaysFedPos = -1; pauseFedPos = -1
+        firedFeeds.clear(); pauseFedPos = -1
         redrawKeepingPlace()
     }
 
@@ -1615,6 +1661,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     }
 
     private fun startNewRun() {
+        firedFeeds.clear()
         currentRun(forceNew = true)
         prefs.edit().putString("runs", runs.toString()).apply()
         toast("New run started. Looks from now on count towards this run.")
