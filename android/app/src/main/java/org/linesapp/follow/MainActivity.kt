@@ -118,6 +118,8 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     private val guessSpan = ForegroundColorSpan(Color.parseColor("#FFB86B"))
     private val guessItalic = StyleSpan(Typeface.ITALIC)
     private var commsDevice = false      // a Bluetooth microphone is routed in
+    private var cur = "s1"               // which script in the library is open
+    private fun k(name: String) = "$name@$cur"
     private val log = java.util.ArrayDeque<String>()   // recent events, for "Send a report"
     private var updateBuild = 0                         // a newer build that's ready to download
     private val APK_URL = "https://github.com/personal-project-maker/lines/releases/download/follow-latest/LinesFollow.apk"
@@ -180,6 +182,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         window.statusBarColor = BG
         window.navigationBarColor = BG
         prefs = getSharedPreferences("lines", MODE_PRIVATE)
+        migrateLibrary()
         fontScale = prefs.getFloat("fontScale", 1f)
         showLevel = prefs.getInt("show", 0)
         readOn = prefs.getBoolean("readOn", false)
@@ -188,11 +191,11 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         engine = prefs.getString("engine", "android") ?: "android"
         Words.sensitivity = prefs.getInt("sens", 1)
         followOthers = prefs.getBoolean("followOthers", true)
-        timing = try { JSONObject(prefs.getString("timing", "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
+        timing = try { JSONObject(prefs.getString(k("timing"), "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
         loadLearned()
         note("App started, version ${versionName()}, engine $engine, mic ${prefs.getString("mic", "phone")}")
         checkForUpdate()
-        runs = try { JSONArray(prefs.getString("runs", "[]")) } catch (e: Exception) { JSONArray() }
+        runs = try { JSONArray(prefs.getString(k("runs"), "[]")) } catch (e: Exception) { JSONArray() }
         local = LocalServer(this, this)
         val room = prefs.getString("room", null)
         val key = prefs.getString("key", null)
@@ -381,6 +384,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         rehearse.add(0, 13, 5, "Lock for performance")
         rehearse.add(0, 22, 6, if (training) "Stop the training read-through" else "Training read-through").setCheckable(true).setChecked(training)
         val scriptMenu: SubMenu = m.menu.addSubMenu(0, 0, 2, "Script")
+        scriptMenu.add(0, 24, 0, "Switch script (${library().length()})")
         scriptMenu.add(0, 12, 0, "Show notes").setCheckable(true).setChecked(showNotes)
         scriptMenu.add(0, 1, 1, "Load a script")
         scriptMenu.add(0, 2, 2, "Make a script (opens the script maker)")
@@ -423,6 +427,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                 21 -> checkForUpdate(manual = true)
                 30 -> downloadUpdate()
                 22 -> toggleTraining()
+                24 -> chooseScript()
                 23 -> setFollowOthers(!followOthers)
             }
             true
@@ -614,13 +619,92 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
 
     // ---------------- script ----------------
     private fun loadSavedScript() {
-        val raw = prefs.getString("script", null)
+        val raw = prefs.getString(k("script"), null)
         if (raw == null) { showNoScript(); return }
         try {
-            useScript(ScriptLoader.parse(raw.toByteArray(Charsets.UTF_8)), prefs.getInt("pos", 0))
+            useScript(ScriptLoader.parse(raw.toByteArray(Charsets.UTF_8)), prefs.getInt(k("pos"), 0))
         } catch (e: Exception) {
             showNoScript()
         }
+    }
+
+    // ---------------- several scripts ----------------
+    private fun library(): JSONArray = try { JSONArray(prefs.getString("library", "[]")) } catch (_: Exception) { JSONArray() }
+
+    /** First run with a library: the single script saved so far becomes the first entry. */
+    private fun migrateLibrary() {
+        if (prefs.contains("library")) { cur = prefs.getString("current", "s1") ?: "s1"; return }
+        val e = prefs.edit(); val a = JSONArray()
+        val old = prefs.getString("script", null)
+        cur = "s1"
+        if (old != null) {
+            val title = try { JSONObject(old).optString("title", "My script") } catch (_: Exception) { "My script" }
+            e.putString("script@s1", old).putInt("pos@s1", prefs.getInt("pos", 0))
+                .putString("runs@s1", prefs.getString("runs", "[]")).putString("timing@s1", prefs.getString("timing", "{}"))
+                .remove("script").remove("pos").remove("runs").remove("timing")
+            a.put(JSONObject().put("id", "s1").put("title", title))
+        }
+        e.putString("library", a.toString()).putString("current", cur).apply()
+    }
+
+    private fun addToLibrary(sc: Script, replaceCurrent: Boolean) {
+        val a = library()
+        if (!replaceCurrent || a.length() == 0) {
+            cur = "s" + System.currentTimeMillis().toString(36)
+            a.put(JSONObject().put("id", cur).put("title", sc.title))
+        } else {
+            for (i in 0 until a.length()) if (a.getJSONObject(i).optString("id") == cur) a.getJSONObject(i).put("title", sc.title)
+            prefs.edit().remove(k("runs")).remove(k("timing")).apply()
+        }
+        prefs.edit().putString("library", a.toString()).putString("current", cur).putString(k("script"), sc.toJson()).putInt(k("pos"), 0).apply()
+    }
+
+    private fun switchScript(id: String) {
+        if (id == cur) return
+        stopListening(); cancelReading(false)
+        prefs.edit().putString(k("runs"), runs.toString()).putInt(k("pos"), p).apply()
+        cur = id
+        prefs.edit().putString("current", cur).apply()
+        runs = try { JSONArray(prefs.getString(k("runs"), "[]")) } catch (_: Exception) { JSONArray() }
+        timing = try { JSONObject(prefs.getString(k("timing"), "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
+        firedFeeds.clear(); lostBuf.clear(); tail.clear(); endGuess(); pauseFedPos = -1; grammarCenter = -100000; lineEnterKey = ""
+        loadSavedScript()
+        note("Switched script to ${script?.title}")
+        toast("Now on: ${script?.title ?: "script"}")
+        startListening()
+    }
+
+    private fun chooseScript() {
+        val a = library()
+        if (a.length() == 0) { pickScript(); return }
+        val ids = (0 until a.length()).map { a.getJSONObject(it).optString("id") }
+        val titles = (0 until a.length()).map { a.getJSONObject(it).optString("title", "Script") }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Switch script")
+            .setSingleChoiceItems(titles, ids.indexOf(cur)) { d, w -> d.dismiss(); switchScript(ids[w]) }
+            .setNeutralButton("Remove one") { _, _ -> removeScript() }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun removeScript() {
+        val a = library()
+        val ids = (0 until a.length()).map { a.getJSONObject(it).optString("id") }
+        val titles = (0 until a.length()).map { a.getJSONObject(it).optString("title", "Script") }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Remove which script?")
+            .setItems(titles) { _, w ->
+                AlertDialog.Builder(this).setTitle("Remove \"${titles[w]}\"?")
+                    .setMessage("Its edits, marks, notes, feeds and progress are removed from this phone. Backups aren't affected.")
+                    .setPositiveButton("Remove") { _, _ ->
+                        val id = ids[w]
+                        val na = JSONArray(); for (i in 0 until a.length()) if (a.getJSONObject(i).optString("id") != id) na.put(a.getJSONObject(i))
+                        prefs.edit().putString("library", na.toString()).remove("script@$id").remove("pos@$id").remove("runs@$id").remove("timing@$id").apply()
+                        if (id == cur) { if (na.length() > 0) { cur = ""; switchScript(na.getJSONObject(0).optString("id")) } else { cur = "s1"; prefs.edit().putString("current", cur).apply(); stopListening(); showNoScript() } }
+                    }.setNegativeButton("Cancel", null).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun showNoScript() {
@@ -661,10 +745,23 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
             val sc = ScriptLoader.parse(bytes)
             val fm = FollowModel(sc)
             if (fm.units.isEmpty()) { toast("That file didn't have any lines in it"); return }
-            useScript(sc, 0)
-            saveScript()
-            toast("Script loaded: ${fm.units.size} lines")
-            restartListening()
+            val load = { replace: Boolean ->
+                stopListening()
+                addToLibrary(sc, replace)
+                runs = JSONArray(); timing = JSONObject(); firedFeeds.clear(); lostBuf.clear(); grammarCenter = -100000
+                useScript(sc, 0)
+                saveScript()
+                toast("Script loaded: ${sc.title}, ${fm.units.size} lines")
+                startListening()
+            }
+            if (script == null || library().length() == 0) load(false)
+            else AlertDialog.Builder(this)
+                .setTitle("Load \"${sc.title}\"")
+                .setMessage("Add it as another script you can switch to, or replace \"${script?.title}\"?")
+                .setPositiveButton("Add as another script") { _, _ -> load(false) }
+                .setNeutralButton("Replace") { _, _ -> load(true) }
+                .setNegativeButton("Cancel", null)
+                .show()
         } catch (e: Exception) {
             toast("Couldn't read that file")
         }
@@ -672,7 +769,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
 
     private fun saveScript() {
         val sc = script ?: return
-        prefs.edit().putString("script", sc.toJson()).putInt("pos", p).apply()
+        prefs.edit().putString(k("script"), sc.toJson()).putInt(k("pos"), p).apply()
         scheduleBackup()
     }
 
@@ -850,7 +947,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
             sp.removeSpan(nowSpan); sp.removeSpan(nowUnderline)
         }
         applyHiding(sp, now)
-        prefs.edit().putInt("pos", p).apply()
+        prefs.edit().putInt(k("pos"), p).apply()
 
         val u = fm.unitAt(minOf(p, fm.E.size - 1))
         if (u != null) {
@@ -1540,7 +1637,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
             }
             r.put("end", System.currentTimeMillis())
             val now = System.currentTimeMillis()
-            if (now - runsSavedAt > 10000) { prefs.edit().putString("runs", runs.toString()).apply(); runsSavedAt = now; scheduleBackup() }
+            if (now - runsSavedAt > 10000) { prefs.edit().putString(k("runs"), runs.toString()).apply(); runsSavedAt = now; scheduleBackup() }
             showTimer()
         }
     }
@@ -1579,9 +1676,24 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         script?.let { o.put("script", JSONObject(it.toJson())) }
         o.put("pos", p)
         o.put("runs", runs)
+        prefs.edit().putString(k("runs"), runs.toString()).putInt(k("pos"), p).apply()
+        val lib = JSONArray()
+        val a = library()
+        for (i in 0 until a.length()) {
+            val id = a.getJSONObject(i).optString("id")
+            val one = JSONObject().put("id", id).put("title", a.getJSONObject(i).optString("title"))
+            prefs.getString("script@$id", null)?.let { one.put("script", JSONObject(it)) }
+            one.put("pos", prefs.getInt("pos@$id", 0))
+            one.put("runs", try { JSONArray(prefs.getString("runs@$id", "[]")) } catch (_: Exception) { JSONArray() })
+            one.put("timing", try { JSONObject(prefs.getString("timing@$id", "{}") ?: "{}") } catch (_: Exception) { JSONObject() })
+            lib.put(one)
+        }
+        o.put("library", lib)
+        o.put("current", cur)
         val settings = JSONObject()
         for ((k, v) in prefs.all) {
-            if (k in setOf("script", "runs", "pos", "room", "key", "shareLocal", "shareOnline", "sentLink", "backupUri", "backupAt", "backupFailed")) continue
+            if (k in setOf("script", "runs", "pos", "room", "key", "shareLocal", "shareOnline", "sentLink", "backupUri", "backupAt", "backupFailed", "library", "current")) continue
+            if (k.contains('@')) continue
             when (v) { is Boolean, is Int, is Long, is Float, is String -> settings.put(k, v) }
         }
         o.put("settings", settings)
@@ -1640,11 +1752,29 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                     o.optJSONObject("settings")?.let { st -> for (k in st.keys()) when (val v = st.get(k)) {
                         is Boolean -> e.putBoolean(k, v); is Int -> e.putInt(k, v); is Long -> e.putLong(k, v)
                         is Double -> e.putFloat(k, v.toFloat()); is String -> e.putString(k, v) } }
-                    o.optJSONArray("runs")?.let { e.putString("runs", it.toString()) }
-                    o.optJSONObject("script")?.let { e.putString("script", it.toString()) }
-                    e.putInt("pos", o.optInt("pos", 0))
+                    val lib = o.optJSONArray("library")
+                    if (lib != null && lib.length() > 0) {
+                        val a = JSONArray()
+                        for (i in 0 until lib.length()) {
+                            val one = lib.getJSONObject(i); val id = one.optString("id")
+                            a.put(JSONObject().put("id", id).put("title", one.optString("title")))
+                            one.optJSONObject("script")?.let { e.putString("script@$id", it.toString()) }
+                            e.putInt("pos@$id", one.optInt("pos", 0))
+                            e.putString("runs@$id", one.optJSONArray("runs")?.toString() ?: "[]")
+                            e.putString("timing@$id", one.optJSONObject("timing")?.toString() ?: "{}")
+                        }
+                        e.putString("library", a.toString())
+                        cur = o.optString("current", a.getJSONObject(0).optString("id"))
+                        e.putString("current", cur)
+                    } else {
+                        // an older backup with one script: it replaces the open one
+                        o.optJSONArray("runs")?.let { e.putString(k("runs"), it.toString()) }
+                        o.optJSONObject("script")?.let { e.putString(k("script"), it.toString()) }
+                        e.putInt(k("pos"), o.optInt("pos", 0))
+                    }
                     e.apply()
-                    runs = try { JSONArray(prefs.getString("runs", "[]")) } catch (_: Exception) { JSONArray() }
+                    runs = try { JSONArray(prefs.getString(k("runs"), "[]")) } catch (_: Exception) { JSONArray() }
+                    timing = try { JSONObject(prefs.getString(k("timing"), "{}") ?: "{}") } catch (_: Exception) { JSONObject() }
                     fontScale = prefs.getFloat("fontScale", 1f); applyFont()
                     showLevel = prefs.getInt("show", 0); updateShowBtn()
                     readOn = prefs.getBoolean("readOn", false)
@@ -1745,13 +1875,13 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         sc.put(k, sc.optInt(k, 0) + looks)
         r.put("end", System.currentTimeMillis())
         val now = System.currentTimeMillis()
-        if (looks > 0 || now - runsSavedAt > 10000) { prefs.edit().putString("runs", runs.toString()).apply(); runsSavedAt = now; scheduleBackup() }
+        if (looks > 0 || now - runsSavedAt > 10000) { prefs.edit().putString(k("runs"), runs.toString()).apply(); runsSavedAt = now; scheduleBackup() }
     }
 
     private fun startNewRun() {
         firedFeeds.clear()
         currentRun(forceNew = true)
-        prefs.edit().putString("runs", runs.toString()).apply()
+        prefs.edit().putString(k("runs"), runs.toString()).apply()
         toast("New run started. Looks from now on count towards this run.")
     }
 
@@ -1816,7 +1946,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
             .setNegativeButton("Clear history") { _, _ ->
                 AlertDialog.Builder(this).setTitle("Clear all your progress history?")
                     .setMessage("The red marks on lines stay. This only clears the runs.")
-                    .setPositiveButton("Clear") { _, _ -> runs = JSONArray(); prefs.edit().putString("runs", "[]").apply() }
+                    .setPositiveButton("Clear") { _, _ -> runs = JSONArray(); prefs.edit().putString(k("runs"), "[]").apply() }
                     .setNegativeButton("Cancel", null).show()
             }
             .show()
@@ -2338,7 +2468,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                     timing.put(lineEnterKey, if (old > 0) old * 0.6 + per * 0.4 else per)
                     val all = timing.optDouble("_all", -1.0)
                     timing.put("_all", if (all > 0) all * 0.8 + per * 0.2 else per)
-                    prefs.edit().putString("timing", timing.toString()).apply()
+                    prefs.edit().putString(k("timing"), timing.toString()).apply()
                 }
             }
             lineEnterKey = ""
@@ -2810,7 +2940,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
 
     override fun onStop() {
         super.onStop()
-        prefs.edit().putString("runs", runs.toString()).apply()
+        prefs.edit().putString(k("runs"), runs.toString()).apply()
         if (prefs.getString("backupUri", null) != null) { handler.removeCallbacks(backupTask); backupNow(pickIfNeeded = false) }
         cancelReading(false)
         visible = false
