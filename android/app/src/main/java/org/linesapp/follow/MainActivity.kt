@@ -399,6 +399,8 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         settings.add(0, 16, 3, "Speech recogniser")
         settings.add(0, 19, 4, "Following sensitivity")
         settings.add(0, 23, 4, "Follow other characters' lines too").setCheckable(true).setChecked(followOthers)
+        settings.add(0, 25, 4, "Auto-scroll when it loses me").setCheckable(true).setChecked(prefs.getBoolean("autoScroll", false))
+        settings.add(0, 26, 4, "Reset my timing for this script")
         settings.add(0, 17, 5, "Forget what it's learned about my voice")
         settings.add(0, 20, 6, "Send a report")
         settings.add(0, 21, 7, "Version ${versionName()}: check for updates")
@@ -428,6 +430,9 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                 30 -> downloadUpdate()
                 22 -> toggleTraining()
                 24 -> chooseScript()
+                25 -> { val on = !prefs.getBoolean("autoScroll", false); prefs.edit().putBoolean("autoScroll", on).apply(); if (!on) endGuess()
+                    toast(if (on) "Auto-scroll on: it keeps moving at your pace while it's looking for you" else "Auto-scroll off: it waits until it recognises you") }
+                26 -> { timing = JSONObject(); prefs.edit().remove(k("timing")).apply(); toast("Timing reset for this script") }
                 23 -> setFollowOthers(!followOthers)
             }
             true
@@ -2448,8 +2453,8 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
 
     /** Your usual milliseconds per word: for this line if known, else your overall pace. */
     private fun msPerWord(u: LineUnit?): Double {
-        if (u != null) timing.optDouble(lineKey(u), -1.0).let { if (it > 0) return it }
-        return timing.optDouble("_all", 380.0)
+        val v = if (u != null && timing.optDouble(lineKey(u), -1.0) > 0) timing.optDouble(lineKey(u)) else timing.optDouble("_all", 450.0)
+        return max(330.0, v)
     }
 
     /** When a line finishes by recognition, remember how long it took per word. */
@@ -2460,7 +2465,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         // finished the previous line?
         if (lineEnterKey.isNotEmpty() && (u == null || lineKey(u) != lineEnterKey)) {
             val prev = fm.units.firstOrNull { lineKey(it) == lineEnterKey }
-            if (prev != null && guessFrom < 0) {
+            if (prev != null && guessFrom < 0 && !training) {
                 val words = prev.end - prev.start
                 val per = (now - lineEnterAt).toDouble() / max(1, words)
                 if (words >= 3 && per in 150.0..1500.0) {
@@ -2479,7 +2484,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     /** Called often: if you're talking but it can't place you, keep moving at your pace through this line. */
     private fun guessTick(now: Long) {
         val fm = model ?: return
-        if (paused || speech == null || readingBlock != 0 || training) { endGuess(); return }
+        if (paused || speech == null || readingBlock != 0 || training || !prefs.getBoolean("autoScroll", false)) { endGuess(); return }
         val talking = now - lastVoiceAt < 1200
         if (!talking) return
         // start only when it's heard you say things that don't match, not just a gap between bursts of words
