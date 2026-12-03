@@ -286,6 +286,9 @@ class FollowModel(val script: Script) {
     val cueNext = ArrayList<Int>()
     /** Other characters' words in the recogniser's spelling, with the start of your next line after them. */
     val cueVocab = ArrayList<Pair<Int, String>>()
+    val cueSi = ArrayList<Int>()
+    val cueIi = ArrayList<Int>()
+    private val cueIndex: List<Int> by lazy { List(cueE.size) { it } }
 
     init {
         val byKey = HashMap<Long, LineUnit>()
@@ -295,7 +298,7 @@ class FollowModel(val script: Script) {
             sc.items.forEachIndexed { ii, it ->
                 if (it.cue != null) {
                     if (sc.skip || it.skip) return@forEachIndexed
-                    for (t in Words.toks(it.t)) { cueE.add(t); cueNext.add(-1); pendE.add(cueE.size - 1) }
+                    for (t in Words.toks(it.t)) { cueE.add(t); cueNext.add(-1); cueSi.add(si); cueIi.add(ii); pendE.add(cueE.size - 1) }
                     for (v in Words.vocab(it.t)) { cueVocab.add(-1 to v); pendV.add(cueVocab.size - 1) }
                 } else {
                     val u = byKey[si * 100000L + ii] ?: return@forEachIndexed
@@ -483,6 +486,23 @@ class FollowModel(val script: Script) {
         searchSeq(E, null, T, p, max(0, p - 10), min(E.size, p + span), 4, 2, 6.0)
 
     /** Other characters' lines near your place: returns the start of your next line after the cue heard. */
+    /** Like locateCue, but returns which cue word was matched (index into cueE). */
+    fun locateCueWord(T: List<String>, p: Int, back: Int = 40, ahead: Int = 400): Int? {
+        if (cueE.isEmpty()) return null
+        var lo = 0
+        while (lo < cueNext.size && cueNext[lo] < p - back) lo++
+        var hi = lo
+        while (hi < cueNext.size && cueNext[hi] <= p + ahead) hi++
+        if (hi <= lo) return null
+        return searchSeq(cueE, cueIndex, T, p, lo, hi, 3, 1, 4.5)
+    }
+
+    /** How many cue words are left after this one before your next line. */
+    fun cueWordsLeft(idx: Int): Int { var k = idx; while (k + 1 < cueNext.size && cueNext[k + 1] == cueNext[idx]) k++; return k - idx }
+
+    /** How many cue words come just before this cursor position (another actor's part before your line). */
+    fun cueWordsBefore(p: Int): Int = cueNext.count { it == p }
+
     fun locateCue(T: List<String>, p: Int, back: Int = 40, ahead: Int = 400): Int? {
         if (cueE.isEmpty()) return null
         var lo = 0

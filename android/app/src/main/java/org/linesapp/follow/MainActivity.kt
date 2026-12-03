@@ -111,6 +111,9 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     private var guessFrom = -1           // auto-scrolling from here because it lost you (-1: not guessing)
     private var guessAcc = 0.0
     private var lastMissAt = 0L          // last time it heard words that didn't match where it thought you were
+    private var arrivedAt = 0L           // when your place reached the start of a line
+    private var arrivedPos = -1
+    private var cueDoneFor = -1          // the line start whose other actors' part has been heard to its end
     private var lastHeardMoveAt = 0L     // last time your place moved because it recognised you
     private var lineEnterAt = 0L         // when you started the current line (for per-line timing)
     private var lineEnterKey = ""
@@ -399,7 +402,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         settings.add(0, 16, 3, "Speech recogniser")
         settings.add(0, 19, 4, "Following sensitivity")
         settings.add(0, 23, 4, "Follow other characters' lines too").setCheckable(true).setChecked(followOthers)
-        settings.add(0, 25, 4, "Auto-scroll when it loses me").setCheckable(true).setChecked(prefs.getBoolean("autoScroll", false))
+        settings.add(0, 25, 4, "Auto-scroll when it loses me").setCheckable(true).setChecked(prefs.getBoolean("autoScroll", true))
         settings.add(0, 26, 4, "Reset my timing for this script")
         settings.add(0, 17, 5, "Forget what it's learned about my voice")
         settings.add(0, 20, 6, "Send a report")
@@ -430,7 +433,7 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
                 30 -> downloadUpdate()
                 22 -> toggleTraining()
                 24 -> chooseScript()
-                25 -> { val on = !prefs.getBoolean("autoScroll", false); prefs.edit().putBoolean("autoScroll", on).apply(); if (!on) endGuess()
+                25 -> { val on = !prefs.getBoolean("autoScroll", true); prefs.edit().putBoolean("autoScroll", on).apply(); if (!on) endGuess()
                     toast(if (on) "Auto-scroll on: it keeps moving at your pace while it's looking for you" else "Auto-scroll off: it waits until it recognises you") }
                 26 -> { timing = JSONObject(); prefs.edit().remove(k("timing")).apply(); toast("Timing reset for this script") }
                 23 -> setFollowOthers(!followOthers)
@@ -964,7 +967,10 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         var target = now?.charStart ?: sp.length
         if (u != null && p == u.start && u.anchorChar >= 0) target = u.anchorChar
         if (moved || force) scrollToChar(target, smooth)
-        if (moved) { lastMoveAt = System.currentTimeMillis(); maybeUpdateGrammar() }
+        if (moved) {
+            lastMoveAt = System.currentTimeMillis(); maybeUpdateGrammar()
+            if (fm.units.any { it.start == p }) { arrivedAt = lastMoveAt; arrivedPos = p }
+        }
         scheduleState()
         if (read && readOn && p != lastArrival) maybeRead()
         // after any reading has started, so a feed at a line's start waits for the other characters
@@ -2422,15 +2428,24 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
         if (probe.size < 4 || (!final && now - lastGlobalTry < 500)) return false
         lastGlobalTry = now
         // someone else's line (live or recorded): you're at the start of your next line after it
-        if (followOthers) fm.locateCue(probe, p)?.let { cp ->
-            lostBuf.clear(); endGuess()
-            lastHeardMoveAt = now
-            if (cp != p) {
+        if (followOthers) fm.locateCueWord(probe, p)?.let { ci ->
+            // it's another actor speaking: that's not losing you
+            lostBuf.clear(); endGuess(); lastMissAt = 0L
+            val target = fm.cueNext[ci]
+            val left = fm.cueWordsLeft(ci)
+            // show where they are in their lines
+            charFor(fm.cueSi[ci], fm.cueIi[ci], -1)?.let { scrollToChar(it, true) }
+            if (left <= 3) cueDoneFor = target
+            // you'd finished your line but it hadn't caught up: you're now waiting through their part
+            val behind = p < target && (fm.unitAt(minOf(p, fm.E.size - 1))?.let { p > it.start } ?: false)
+            if (target != p && (left <= 3 || behind)) {
+                // their part is ending (or you'd already finished your line): your next line is up
                 tail.clear(); uttStart = -1
-                note("Heard another character's line: word $p -> $cp")
-                lastArrival = cp
-                setPos(cp, smooth = true, force = true)
+                note("Heard another actor (${left} words left in their part): word $p -> $target")
+                lastArrival = target
+                setPos(target, smooth = true, force = left <= 3)
             }
+            lastHeardMoveAt = now
             return true
         }
         val np = fm.locateAhead(probe, p) ?: (if (probe.size >= 6) fm.locateAnywhere(probe, p) else null) ?: return false
@@ -2484,13 +2499,21 @@ class MainActivity : Activity(), RecognitionListener, RemoteHost {
     /** Called often: if you're talking but it can't place you, keep moving at your pace through this line. */
     private fun guessTick(now: Long) {
         val fm = model ?: return
-        if (paused || speech == null || readingBlock != 0 || training || !prefs.getBoolean("autoScroll", false)) { endGuess(); return }
+        if (paused || speech == null || readingBlock != 0 || training || !prefs.getBoolean("autoScroll", true)) { endGuess(); return }
         val talking = now - lastVoiceAt < 1200
         if (!talking) return
         // start only when it's heard you say things that don't match, not just a gap between bursts of words
         if (guessFrom < 0 && (now - lastHeardMoveAt < 2500 || now - lastMissAt > 1500)) return
         val u = fm.unitAt(minOf(p, fm.E.size - 1)) ?: return
         if (p >= u.end) return
+        if (guessFrom < 0 && p == u.start) {
+            // at the start of your line with another actor's part before it: wait for them
+            val cueWords = fm.cueWordsBefore(p)
+            if (cueWords > 0 && cueDoneFor != p && !readOn) {
+                val waited = if (arrivedPos == p) now - arrivedAt else 0L
+                if (waited < cueWords * 420L + 1500L) return
+            }
+        }
         if (guessFrom < 0) { guessFrom = p; guessAcc = 0.0; note("Lost you; auto-scrolling from word $p") }
         guessAcc += 250.0 / msPerWord(u)
         if (guessAcc >= 1.0) {
